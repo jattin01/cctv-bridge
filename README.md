@@ -1,0 +1,116 @@
+# CCTV Bridge
+
+> Source mirror. Installs and updates come from your portal, which serves this code as a signed release;
+> this repository is the public copy of the same source and builds the Docker image.
+
+Open-source agent (Apache-2.0) that connects the DVRs, NVRs and IP cameras of one site to a CCTV portal **without
+opening anything on the router**. It runs on any always-on computer in the camera network (Windows PC, Linux box,
+Raspberry Pi, Mac, NAS with Docker), finds the devices, reads their streams locally and sends pictures to the
+portal over outgoing HTTPS.
+
+```
+ site network (192.168.x.x)                                     internet
+ ┌──────────┐  RTSP/ONVIF  ┌──────────────┐  HTTPS (outgoing only)  ┌────────────┐
+ │ DVR / NVR│◄────────────►│ CCTV Bridge  │────────────────────────►│   portal   │
+ │ IP cams  │   (LAN only) │ (this repo)  │  signed config, cmds ◄──│            │
+ └──────────┘              └──────────────┘                          └────────────┘
+```
+
+* DVR passwords and RTSP streams never leave the site network; only JPEG pictures are uploaded.
+* Works behind CGNAT / Jio / 4G routers: no public IP and no port forwarding.
+* Supports RTSP / RTSPS, ONVIF (Profile S: discovery, device info, stream URIs, main + sub stream), HTTP MJPEG / HLS,
+  JPEG snapshot cameras, USB webcams, and built-in templates for Hikvision / Prama / HiLook, Dahua / CP Plus /
+  Amcrest, Uniview, TP-Link Tapo / VIGI, Reolink, XMEye, Axis, the Android "IP Webcam" app, and custom URL templates.
+
+## Install
+
+In the portal: **Bridges → Add bridge** shows the right one-line command with a pairing code already filled in.
+
+| System | Command (run as administrator / root) |
+|---|---|
+| Linux, Raspberry Pi, macOS | `curl -fsSL '<portal>/api/bridge/install.sh?code=123456' \| sudo bash` |
+| Windows 10/11, Server 2016+ | `powershell -NoProfile -ExecutionPolicy Bypass -Command "iex ((New-Object Net.WebClient).DownloadString('<portal>/api/bridge/install.ps1?code=123456'))"` |
+| Docker / NAS | `docker run -d --name cctv-bridge --restart unless-stopped --network host -v cctv-bridge:/data -e CCTV_SERVER=<portal> -e CCTV_PAIR_CODE=123456 ghcr.io/<owner>/cctv-bridge:2` (image for amd64 + arm64; update with `docker pull` and recreate the container) |
+
+Read the script first if you like: `curl -fsSL <portal>/api/bridge/install.sh | less`.
+
+What the installer does:
+
+* creates a service account (`cctvbridge` on Linux; `SYSTEM` scheduled task on Windows) and a private Python
+  environment (`/opt/cctv-bridge`, `C:\Program Files\CCTVBridge`);
+* downloads the release, verifies its **Ed25519 signature** and **SHA-256** against the portal's signing key, and
+  refuses to install on mismatch;
+* installs a service that starts at boot and restarts by itself (systemd with sandboxing, launchd, or a Windows
+  scheduled task), and a Start-menu link to the local status page.
+
+Without a code: install without `?code=`, the bridge then shows its own code (like `ABCD-1234`) on
+`http://127.0.0.1:47652` and in `cctv-bridge status`; type it into **Bridges → Add bridge → I have a code**.
+
+Uninstall: `curl -fsSL '<portal>/api/bridge/install.sh' | sudo bash -s -- --uninstall [--purge]` · Windows: `"%ProgramFiles%\CCTVBridge\uninstall.ps1"`.
+
+## Use
+
+```
+cctv-bridge status          state, portal, cameras, last errors
+cctv-bridge doctor          version, pairing, OpenCV/FFmpeg, local networks, portal reachable, disk free
+cctv-bridge scan            find devices on this network (ONVIF WS-Discovery + port scan)
+cctv-bridge test <url>      read one picture from an RTSP / HTTP address
+cctv-bridge pair <code>     pair with a portal code (or the bridge's own code)
+cctv-bridge forget          unpair (keeps the program)
+cctv-bridge version
+```
+
+Local status page: `http://127.0.0.1:47652` (only reachable from the computer itself).
+
+Everything else — adding devices, choosing channels, frames per second, resolution, restart, update, logs — is done
+remotely from the portal. Settings arrive **signed**; the bridge rejects anything not signed by its portal.
+
+## Updates
+
+Releases are signed by the portal. With auto-update on, the bridge installs a new version into
+`versions/<version>`, switches, and if the new version fails to start three times within a minute the launcher
+goes back to the previous version and blocks the faulty one. Channel per bridge: stable, beta or pinned.
+
+## Extensions
+
+Drop a Python file into `<data>/plugins/` (Linux `/var/lib/cctv-bridge/plugins`, Windows
+`C:\ProgramData\CCTVBridge\plugins`, Docker `/data/plugins`). It must belong to the administrator and must not be
+writable by others. The portal can never send code to a bridge.
+
+```python
+from cctvbridge.connectors import SourceError
+
+class MyBrand:
+    name = "mybrand"
+    def handles(self, source): return source.startswith("mybrand://")
+    def frames(self, source, opts, stop):          # yield BGR numpy pictures until stop.is_set()
+        ...
+
+def register(registry):
+    registry.add_connector(MyBrand())
+    # registry.add_profile({...})   device template (URL patterns, ports)
+    # registry.add_discovery(fn)    fn(settings) -> [found devices]
+```
+
+## Resources
+
+Measured on x86 Linux: about 45 MB RAM for the agent itself, plus the stream decoding (a few % CPU per camera at
+3 pictures/second from a sub stream). Low-power devices (Raspberry Pi, old PCs): keep the sub stream (default) and
+lower pictures per second / height in the portal.
+
+## Develop
+
+```
+python -m venv .venv && .venv/bin/pip install -r requirements.txt
+CCTV_SERVER=https://portal.example CCTV_BRIDGE_HOME=/tmp/bridge PYTHONPATH=. python -m cctvbridge run
+```
+
+Layout: `cctvbridge/` agent (agent, api, crypto, onvif, profiles, discovery, connectors, updater, localui, cli),
+`launcher/` version switch + rollback, `install/` installers, `Dockerfile`.
+
+The older `bridge_app.py` / `CCTVBridge.exe` (version 1) keeps working with the portal's Sites page; new sites
+should use this agent.
+
+## Licence
+
+Apache License 2.0 — see `LICENSE`.

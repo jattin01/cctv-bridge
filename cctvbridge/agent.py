@@ -1,0 +1,424 @@
+"""The bridge agent (runs as a background service).
+
+    not paired -> pair with a portal code (CCTV_PAIR_CODE / `cctv-bridge pair 123456` / local page), or show a
+                  claim code for an admin to type in the portal
+    paired     -> fetch the signed config -> run one worker per camera -> heartbeat every ~10 s (health, cameras,
+                  warnings) -> long-poll for commands (scan, test a device, restart, update, upload logs)
+
+Everything is outgoing HTTPS. If the portal is unreachable the cameras keep their last config and it retries.
+"""
+from __future__ import annotations
+
+import concurrent.futures as cf
+import logging
+import os
+import threading
+import time
+from datetime import datetime, timezone
+
+from . import __version__, crypto, devices, discovery, sysinfo, updater
+from . import logs as logmod
+from .api import ApiError, Portal, Unauthorized
+from .camera import CameraWorker
+from .connectors import default_registry
+from .state import Identity, Keys, LocalState, home, read_json, write_json
+
+log = logging.getLogger("cctv-bridge")
+DEFAULT_SERVER = os.environ.get("CCTV_SERVER", "https://cctv-agent.welovegoogle.ai")
+BUILTIN_SETTINGS = {"fps": 3.0, "height": 720, "quality": 75, "heartbeat_sec": 10, "max_cameras": 32, "transport": "tcp",
+                    "discovery": {"enabled": True, "every_min": 10, "subnets": [], "onvif": True, "webcams": False},
+                    "retry": {"initial_sec": 3, "max_sec": 60}, "timeouts": {"connect_sec": 8, "read_sec": 8},
+                    "log_level": "INFO"}
+
+
+class Agent:
+    def __init__(self, server: str | None = None) -> None:
+        self.home = home()
+        self.log_path, self.shipper = logmod.setup(self.home)
+        self.keys = Keys(self.home)
+        self.ident = Identity.load(self.home)
+        if server:
+            self.ident.server = server.rstrip("/")
+        self.ident.server = self.ident.server or DEFAULT_SERVER
+        self.local = LocalState.load(self.home)
+        self.registry = default_registry(self.home / "plugins")
+        self.portal: Portal | None = None
+        self.config: dict = {}
+        self.settings: dict = dict(BUILTIN_SETTINGS)
+        self.workers: dict[str, CameraWorker] = {}
+        self.failed: dict[str, dict] = {}                  # cameras that could not even be built (bad login ...)
+        self.ids: dict[str, str] = {}
+        self._lock = threading.RLock()
+        self.stop = threading.Event()
+        self.exit_code = 0
+        self.started_at = datetime.now(timezone.utc)
+        self.message = "Starting"
+        self.last_heartbeat = 0.0
+        self.pending_discovered: list[dict] | None = None
+        self.scanning = False
+        self._seen_cmds: set[int] = set()
+        self._update_tried: dict[str, float] = {}
+        self._pool = cf.ThreadPoolExecutor(max_workers=4, thread_name_prefix="cmd")
+        self._config_lock = threading.Lock()
+        self._load_cached_config()
+
+    # ------------------------------------------------------------ pairing
+    def pair(self, code: str, server: str | None = None) -> dict:
+        if server:
+            self.ident.server = server.rstrip("/")
+        p = Portal(self.ident.server)
+        d = p.pair(code, self.keys.box_pub)
+        self._paired(d)
+        return d
+
+    def _paired(self, d: dict) -> None:
+        self.ident.bridge_id, self.ident.token = d["bridge_id"], d["token"]
+        self.ident.signing_pub, self.ident.site, self.ident.name = d["signing_pub"], d.get("site") or "", d.get("name") or ""
+        self.ident.claim_poll = self.ident.claim_code = ""
+        self.ident.save(self.home)
+        self.portal = Portal(self.ident.server, self.ident.token)
+        log.warning("Paired as %s with site '%s' (portal key %s)", d["bridge_id"], d.get("site"),
+                    crypto.fingerprint(d["signing_pub"]))
+
+    def _wait_for_pairing(self) -> None:
+        """No token: use CCTV_PAIR_CODE once, else show a claim code until an admin types it in the portal."""
+        code = os.environ.get("CCTV_PAIR_CODE", "").strip()
+        if code:
+            try:
+                self.pair(code)
+                return
+            except ApiError as e:
+                log.error("Pairing with the code from the installer failed: %s", e.detail)
+        p = Portal(self.ident.server)
+        while not self.stop.is_set() and not self.ident.paired:
+            disk = Identity.load(self.home)                 # paired meanwhile with `cctv-bridge pair CODE`
+            if disk.paired:
+                self.ident = disk
+                self._load_cached_config()
+                return
+            try:
+                if not self.ident.claim_poll or time.time() > self.ident.claim_expires:
+                    d = p.claim_start(self.keys.box_pub)
+                    self.ident.claim_poll, self.ident.claim_code = d["poll"], d["claim_code"]
+                    self.ident.claim_expires = time.time() + float(d.get("expires_in", 1800)) - 30
+                    self.ident.save(self.home)
+                    log.warning("Not paired yet. In the portal: Bridges -> Add bridge -> 'I have a code from the bridge' "
+                                "-> type %s  (or open http://localhost:47652 on this machine)", self.ident.claim_code)
+                self.message = f"Waiting to be added in the portal - code {self.ident.claim_code}"
+                got = p.claim_poll(self.ident.claim_poll)
+                if got:
+                    self._paired(got)
+                    return
+            except ApiError as e:
+                if e.status == 410:
+                    self.ident.claim_poll = ""
+                    continue
+                self.message = f"Portal not reachable: {e.detail}"
+                log.warning("Pairing: %s", e)
+                self.stop.wait(20)
+                continue
+            self.stop.wait(5)
+
+    # ------------------------------------------------------------ config
+    def _load_cached_config(self) -> None:
+        signed = read_json(self.home / "config.json")
+        if signed and self.ident.signing_pub:
+            try:
+                self.config = crypto.verify(self.ident.signing_pub, signed)
+                self.settings = {**BUILTIN_SETTINGS, **(self.config.get("settings") or {})}
+            except crypto.CryptoError:
+                log.error("Saved config has a bad signature - ignored")
+
+    def fetch_config(self) -> None:
+        with self._config_lock:
+            signed = self.portal.config()
+            doc = crypto.verify(self.ident.signing_pub, signed)
+            if doc.get("bridge_id") != self.ident.bridge_id:
+                raise crypto.CryptoError("config is for another bridge")
+            write_json(self.home / "config.json", signed)
+            self.config = doc
+            self.settings = {**BUILTIN_SETTINGS, **(doc.get("settings") or {})}
+            logging.getLogger().setLevel(getattr(logging, self.settings.get("log_level", "INFO"), logging.INFO))
+            log.info("Config version %s applied (%d device(s))", doc.get("version"), len(doc.get("devices") or []),
+                     extra={"ship": True})
+        self.sync_cameras()
+
+    def wanted(self) -> dict[str, dict]:
+        """key -> {name, kind, source, camera_id} for every camera this bridge should send."""
+        out: dict[str, dict] = {}
+        self.failed = {}
+        extra = (self.config.get("profiles") or []) + self.registry.profiles
+        for dev in self.config.get("devices") or []:
+            try:
+                pwd = self.keys.open_sealed(dev.get("secret") or "", self.ident.bridge_id)
+            except crypto.CryptoError:
+                for ch in dev.get("channels") or []:
+                    if ch.get("enabled"):
+                        self.failed[f"dev:{dev['id']}:{ch['channel']}"] = {
+                            "name": ch.get("name") or dev["name"], "kind": dev["kind"],
+                            "error": "password cannot be opened on this bridge - type it again in the portal (Devices)"}
+                continue
+            for ch in dev.get("channels") or []:
+                if not ch.get("enabled"):
+                    continue
+                key = f"dev:{dev['id']}:{ch['channel']}"
+                try:
+                    src = devices.source_for(dev, int(ch["channel"]), ch.get("stream") or "sub", pwd, extra)
+                except Exception as e:  # noqa: BLE001
+                    self.failed[key] = {"name": ch.get("name") or dev["name"], "kind": dev["kind"], "error": str(e)[:200]}
+                    continue
+                out[key] = {"name": ch.get("name") or f"{dev['name']} CH{ch['channel']}", "kind": dev["kind"],
+                            "source": src, "camera_id": ch.get("camera_id")}
+        for c in self.local.cameras:
+            if c.enabled and c.source:
+                try:
+                    pwd = self.keys.dec_local(c.secret)
+                except crypto.CryptoError:
+                    continue
+                src = c.source.replace("{user}", c.username).replace("{password}", pwd)
+                out[f"local:{c.key}"] = {"name": c.name, "kind": c.kind, "source": src, "camera_id": None}
+        limit = int(self.settings.get("max_cameras") or 32)
+        return dict(list(out.items())[:limit])
+
+    def sync_cameras(self) -> None:
+        if not self.portal:
+            return
+        want = self.wanted()
+        with self._lock:
+            for key in list(self.workers):
+                w = self.workers[key]
+                if key not in want or want[key]["source"] != w.source:
+                    w.stop()
+                    del self.workers[key]
+            for key, c in want.items():
+                w = self.workers.get(key)
+                if w is None:
+                    w = CameraWorker(key, c["name"], c["kind"], c["source"], self.registry, self.portal, self.settings)
+                    w.camera_id = c["camera_id"] or self.ids.get(key)
+                    w.start()
+                    self.workers[key] = w
+                    log.info("Sending %s", c["name"], extra={"ship": True})
+                else:
+                    w.apply(self.settings)
+                    w.name = c["name"]
+                    if c["camera_id"]:
+                        w.camera_id = c["camera_id"]
+
+    # ------------------------------------------------------------ heartbeat + commands
+    def camera_report(self) -> list[dict]:
+        with self._lock:
+            out = [w.status() for w in self.workers.values()]
+        out += [{"key": k, "name": v["name"], "kind": v["kind"], "ok": False, "fps": 0, "sent": 0, "error": v["error"]}
+                for k, v in self.failed.items()]
+        return out
+
+    def heartbeat(self) -> None:
+        sent_logs = self.shipper.drain()
+        body = {**_sysinfo(), "started_at": self.started_at.isoformat(), "applied_version": int(self.config.get("version") or 0),
+                "metrics": sysinfo.metrics(self.home), "cameras": self.camera_report(), "logs": sent_logs}
+        found = self.pending_discovered
+        if found is not None:
+            body["discovered"] = found[:256]
+        try:
+            d = self.portal.heartbeat(body)
+        except Exception:
+            self.shipper.give_back(sent_logs)
+            raise
+        self.last_heartbeat = time.time()
+        if found is not None and self.pending_discovered is found:
+            self.pending_discovered = None
+        self.ident.site, self.ident.name = d.get("site") or self.ident.site, d.get("name") or self.ident.name
+        self.ids.update(d.get("cameras") or {})
+        with self._lock:
+            for key, w in self.workers.items():
+                if self.ids.get(key):
+                    w.camera_id = self.ids[key]
+        removed = set(d.get("removed") or [])
+        if removed:
+            changed = False
+            for c in self.local.cameras:
+                if f"local:{c.key}" in removed and c.enabled:
+                    c.enabled, changed = False, True
+                    log.warning("%s was deleted in the portal - not sent any more", c.name)
+            if changed:
+                self.local.save(self.home)
+                self.sync_cameras()
+        if int(d.get("config_version") or 0) != int(self.config.get("version") or 0):
+            self.fetch_config()
+        for c in d.get("commands") or []:
+            self.run_command(c)
+        upd = d.get("update")
+        if upd and self.config.get("update", {}).get("auto", True) and updater.app_dir() is not None \
+                and upd not in updater.blocked() and time.time() - self._update_tried.get(upd, 0) > 600:
+            self._update_tried[upd] = time.time()            # at most one try per version every 10 minutes
+            self.run_command({"id": 0, "kind": "update", "args": {}})
+        n = len(self.workers)
+        ok = sum(1 for w in self.workers.values() if w.ok)
+        self.message = f"Connected to “{self.ident.site}” · {ok}/{n} camera(s) sending"
+
+    def run_command(self, c: dict) -> None:
+        cid = int(c.get("id") or 0)
+        if cid and cid in self._seen_cmds:
+            return
+        if cid:
+            self._seen_cmds.add(cid)
+            if len(self._seen_cmds) > 2000:
+                self._seen_cmds = set(sorted(self._seen_cmds)[-500:])
+        self._pool.submit(self._do_command, c)
+
+    def _do_command(self, c: dict) -> None:
+        kind, args, cid = c.get("kind"), c.get("args") or {}, int(c.get("id") or 0)
+        log.info("Command from the portal: %s", kind, extra={"ship": True})
+        ok, result = True, {}
+        try:
+            if kind == "scan":
+                found = self.scan()
+                result = {"devices": found, "message": f"{len(found)} device(s) found"}
+            elif kind == "test_device":
+                pwd = self.keys.open_sealed(args.get("secret") or "", self.ident.bridge_id)
+                extra = (self.config.get("profiles") or []) + self.registry.profiles
+                ok, result = devices.test(args, pwd, self.registry, self.settings, extra)
+            elif kind == "reload_config":
+                self.fetch_config()
+                result = {"message": f"config version {self.config.get('version')} applied"}
+            elif kind == "upload_logs":
+                lines = logmod.tail(self.log_path, 500)
+                self.portal.logs([{"ts": time.time(), "level": "LOG", "message": ln} for ln in lines[-200:]])
+                result = {"message": f"{min(200, len(lines))} log lines uploaded", "log": True}
+            elif kind == "restart":
+                result = {"message": "restarting"}
+                self._finish(cid, True, result)
+                self.shutdown(updater.RESTART_CODE)
+                return
+            elif kind == "update":
+                doc = updater.check(self.portal, self.ident.signing_pub)
+                if not doc:
+                    result = {"message": f"already up to date ({__version__})"}
+                else:
+                    ver = updater.install(self.portal, doc)
+                    result = {"message": f"updated to {ver}, restarting"}
+                    self._finish(cid, True, result)
+                    self.shutdown(updater.RESTART_CODE)
+                    return
+            else:
+                ok, result = False, {"message": f"unknown command {kind}"}
+        except Exception as e:  # noqa: BLE001
+            ok, result = False, {"message": str(e)[:300]}
+            log.warning("Command %s failed: %s", kind, e)
+        self._finish(cid, ok, result)
+
+    def _finish(self, cid: int, ok: bool, result: dict) -> None:
+        if not cid:
+            return
+        try:
+            self.portal.command_result(cid, ok, result)
+        except ApiError as e:
+            log.warning("Could not send the result of command %s: %s", cid, e)
+
+    def scan(self) -> list[dict]:
+        self.scanning = True
+        try:
+            found = discovery.scan(self.settings, self.registry)
+            self.local.found = found
+            self.local.save(self.home)
+            self.pending_discovered = found            # goes to the portal with the next heartbeat
+            return found
+        finally:
+            self.scanning = False
+
+    # ------------------------------------------------------------ loops
+    def _heartbeat_loop(self) -> None:
+        fails = 0
+        while not self.stop.is_set() and self.ident.paired:
+            try:
+                self.heartbeat()
+                fails = 0
+            except Unauthorized:
+                log.error("The portal does not know this bridge any more (removed?). Pairing again.")
+                self._unpair()
+                return
+            except (ApiError, crypto.CryptoError) as e:
+                fails += 1
+                self.message = f"Portal: {e}"
+                log.warning("Heartbeat failed: %s", e)
+            except Exception:  # noqa: BLE001
+                fails += 1
+                log.exception("Heartbeat error")
+            wait = int(self.settings.get("heartbeat_sec") or 10)
+            self.stop.wait(min(120, wait * (2 ** min(fails, 3))) if fails else wait)
+
+    def _command_loop(self) -> None:
+        while not self.stop.is_set() and self.ident.paired and self.portal:
+            try:
+                for c in self.portal.commands(wait=25):
+                    self.run_command(c)
+            except Unauthorized:
+                return
+            except ApiError:
+                self.stop.wait(10)
+            except Exception:  # noqa: BLE001
+                log.exception("Command poll error")
+                self.stop.wait(10)
+
+    def _scan_loop(self) -> None:
+        self.stop.wait(30)
+        while not self.stop.is_set() and self.ident.paired:
+            disc = self.settings.get("discovery") or {}
+            if disc.get("enabled", True):
+                try:
+                    self.scan()
+                except Exception:  # noqa: BLE001
+                    log.exception("Scan failed")
+            self.stop.wait(max(120, int(disc.get("every_min") or 10) * 60))
+
+    def _unpair(self) -> None:
+        with self._lock:
+            for w in self.workers.values():
+                w.stop()
+            self.workers.clear()
+        self.ident.token = self.ident.bridge_id = ""
+        self.ident.save(self.home)
+        self.portal = None
+        self.config = {}
+
+    def run(self) -> int:
+        from . import localui
+        log.warning("CCTV Bridge %s starting (data: %s)", __version__, self.home)
+        try:
+            localui.start(self)
+        except OSError as e:
+            log.warning("Local page not started: %s", e)
+        while not self.stop.is_set():
+            if not self.ident.paired:
+                self._wait_for_pairing()
+                if self.stop.is_set():
+                    break
+            self.portal = Portal(self.ident.server, self.ident.token)
+            try:
+                self.fetch_config()
+            except Unauthorized:
+                self._unpair()
+                continue
+            except (ApiError, crypto.CryptoError) as e:
+                log.warning("Config not fetched (%s) - running the saved one", e)
+                self.sync_cameras()
+            threads = [threading.Thread(target=f, daemon=True, name=n) for f, n in
+                       ((self._heartbeat_loop, "heartbeat"), (self._command_loop, "commands"), (self._scan_loop, "scan"))]
+            for t in threads:
+                t.start()
+            while not self.stop.is_set() and self.ident.paired:
+                self.stop.wait(1)
+        with self._lock:
+            for w in self.workers.values():
+                w.stop()
+        log.warning("CCTV Bridge stopped")
+        return self.exit_code
+
+    def shutdown(self, code: int = 0) -> None:
+        self.exit_code = code
+        self.stop.set()
+
+
+def _sysinfo() -> dict:
+    from .api import system_info
+    return system_info()
