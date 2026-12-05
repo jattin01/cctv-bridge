@@ -55,11 +55,27 @@ jobs:
             try { $s = Invoke-RestMethod http://127.0.0.1:47652/api/status -TimeoutSec 3; $ok = $true; break } catch { Start-Sleep 5 }
           }
           Get-Content "$env:ProgramData\CCTVBridge-setup.log" -Tail 25 -ErrorAction SilentlyContinue
-          if (-not $ok) { Get-Content "$env:RUNNER_TEMP\setup.log" -Tail 40; Write-Error "bridge did not start"; exit 1 }
+          if (-not $ok) { Get-Content "$env:RUNNER_TEMP\setup.log" -Tail 40; Write-Host "::error::bridge did not answer on 127.0.0.1:47652 within 2 minutes (setup exit $($p.ExitCode))"; exit 1 }
           Write-Host "bridge $($s.version) running; paired=$($s.paired); message: $($s.message)"
-          if (-not (Test-Path "$env:ProgramFiles\CCTVBridge Tray\CCTVBridgeTray.exe")) { Write-Error "tray not installed"; exit 1 }
+          if (-not (Test-Path "$env:ProgramFiles\CCTVBridge Tray\CCTVBridgeTray.exe")) { Write-Host "::error::tray program not installed"; exit 1 }
           python windows\tray.py --check
-          if ((Get-ScheduledTask -TaskName "CCTV Bridge").State -ne "Running") { Write-Error "service task not running"; exit 1 }
+          $state = (Get-ScheduledTask -TaskName "CCTV Bridge").State
+          Write-Host "task state: $state"
+          if ($state -ne "Running") { Write-Host "::error::service task state is $state"; exit 1 }
+
+      - name: diagnostics (on failure, as annotations)
+        if: failure()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Continue"
+          function Note($title, $text) { $t = ($text | Out-String); if ($t.Length -gt 3500) { $t = $t.Substring($t.Length - 3500) }
+            Write-Host ("::error title=$title::" + ($t -replace "%", "%25" -replace "`r", "" -replace "`n", "%0A")) }
+          Note "inno setup log" (Get-Content "$env:RUNNER_TEMP\setup.log" -Tail 40 -ErrorAction SilentlyContinue)
+          Note "install script transcript" (Get-Content "$env:ProgramData\CCTVBridge-setup.log" -Tail 60 -ErrorAction SilentlyContinue)
+          Note "files" (Get-ChildItem "$env:ProgramFiles\CCTVBridge", "$env:ProgramFiles\CCTVBridge Tray", "$env:ProgramData\CCTVBridge" -ErrorAction SilentlyContinue | Select-Object FullName | Out-String)
+          Note "task" (Get-ScheduledTask -TaskName "CCTV Bridge" -ErrorAction SilentlyContinue | Get-ScheduledTaskInfo | Format-List | Out-String)
+          Note "bridge log" (Get-ChildItem "$env:ProgramData\CCTVBridge" -Recurse -Filter *.log -ErrorAction SilentlyContinue | ForEach-Object { "== $($_.FullName)"; Get-Content $_.FullName -Tail 40 })
+          Note "python processes" (Get-CimInstance Win32_Process -Filter "Name like 'python%'" | Select-Object ProcessId, CommandLine | Format-List | Out-String)
 
       - name: test uninstall
         shell: pwsh
