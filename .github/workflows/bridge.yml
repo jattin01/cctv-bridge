@@ -31,5 +31,10 @@ jobs:
             -g 15 -f rtsp rtsp://127.0.0.1:8554/cam >/tmp/push.log 2>&1 &
           sleep 4
           cat /tmp/push.log
-      - run: python -m pytest -q tests
+      - name: tests
         env: { RTSP_TEST_URL: "rtsp://127.0.0.1:8554/cam" }
+        run: |
+          set -o pipefail
+          python -m pytest -q -rA tests 2>&1 | tee /tmp/t.log || {
+            t=$(grep -E "Error|error|assert|FAILED|failed" /tmp/t.log | tail -30 | cut -c1-300)
+            echo "::error title=pytest::$(echo "$t" | sed ':a;N;$!ba;s/%/%25/g;s/\n/%0A/g')"; exit 1; }
