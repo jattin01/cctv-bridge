@@ -145,7 +145,9 @@ begin
   Url := Portal + '/api/bridge/install.ps1';
   if PairCode <> '' then Url := Url + '?code=' + PairCode;
   LogFile := ExpandConstant('{commonappdata}\CCTVBridge-setup.log');
-  Cmd := '-NoProfile -ExecutionPolicy Bypass -Command "Start-Transcript -Path ''' + LogFile + ''' -Force | Out-Null; ' +
+  { Windows PowerShell 5.1 must not inherit PowerShell 7 module paths (Get-FileHash etc. then fail to load). }
+  Cmd := '-NoProfile -ExecutionPolicy Bypass -Command "$env:PSModulePath = [Environment]::GetEnvironmentVariable(''PSModulePath'', ''Machine''); ' +
+         'Start-Transcript -Path ''' + LogFile + ''' -Force | Out-Null; ' +
          '[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; ' +
          '$rc = 0; try { iex ((New-Object Net.WebClient).DownloadString(''' + Url + ''')) } ' +
          'catch { Write-Host $_; $rc = 1 }; Stop-Transcript | Out-Null; exit $rc"';
