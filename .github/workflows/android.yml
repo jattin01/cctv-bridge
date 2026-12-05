@@ -61,7 +61,7 @@ jobs:
         run: |
           set -o pipefail
           gradle --no-daemon assembleDebug 2>&1 | tee /tmp/g.log || {
-            t=$(grep -E "^e: |error:|ERROR|What went wrong|> |Caused by|Exception" /tmp/g.log | head -40 | cut -c1-300)
+            t=$( (grep -A12 "What went wrong" /tmp/g.log; grep -E "^e: |error:|Caused by" /tmp/g.log) | head -50 | cut -c1-300)
             echo "::error title=gradle::$(echo "$t" | sed ':a;N;$!ba;s/%/%25/g;s/\n/%0A/g')"; exit 1; }
       - name: rename
         run: cp android/app/build/outputs/apk/debug/app-debug.apk "CCTV-1.0.${{ github.run_number }}-test.apk"

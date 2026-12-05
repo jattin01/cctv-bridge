@@ -47,7 +47,7 @@ chaquopy {
         }
     }
     sourceSets {
-        getByName("main") { srcDir(layout.buildDirectory.dir("bridge-python")) }
+        getByName("main") { srcDir("build/bridge-python") }
     }
 }
 

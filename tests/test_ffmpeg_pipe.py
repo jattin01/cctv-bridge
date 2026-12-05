@@ -29,6 +29,8 @@ def take(gen, n, stop):
         out.append(f)
         if len(out) >= n:
             stop.set()
+            break
+    gen.close()
     return out
 
 

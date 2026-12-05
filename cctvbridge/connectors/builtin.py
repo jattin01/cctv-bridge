@@ -86,6 +86,8 @@ def _pipe_frames(source: str, opts: dict, stop, rtsp: bool, open_error: str):
                 if img is not None:
                     state["last"], state["got"] = time.time(), True
                     yield img
+                    if stop.is_set():
+                        return
         if stop.is_set():
             return
         err = (p.stderr.read() or b"").decode("utf-8", "replace").strip().splitlines()
