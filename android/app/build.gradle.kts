@@ -34,6 +34,7 @@ val syncBridge by tasks.registering(Sync::class) {
     into(layout.buildDirectory.dir("bridge-python/cctvbridge"))
 }
 tasks.named("preBuild") { dependsOn(syncBridge) }
+tasks.matching { it.name.startsWith("merge") && it.name.endsWith("PythonSources") }.configureEach { dependsOn(syncBridge) }
 
 chaquopy {
     defaultConfig {
