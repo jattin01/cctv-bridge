@@ -1,3 +1,7 @@
 __pycache__/
 *.pyc
 .venv/
+windows/dist/
+windows/build/
+windows/*.spec
+windows/cctv.ico
