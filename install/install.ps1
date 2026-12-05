@@ -50,6 +50,10 @@ try {
   Say "Installing packages (OpenCV, requests, cryptography, psutil)"
   & $py -m pip install -q --no-warn-script-location --upgrade "opencv-python-headless>=4.8" "numpy>=1.24" "requests>=2.31" "cryptography>=41" "psutil>=5.9"
   if ($LASTEXITCODE -ne 0) { Die "package install failed" }
+  # The embedded Python ignores PYTHONPATH (it has a ._pth file); this .pth line makes it use PYTHONPATH again,
+  # which the launcher and cctv-bridge.cmd set to the active version folder.
+  Set-Content "$App\python\Lib\site-packages\cctvbridge-path.pth" `
+    "import os, sys; sys.path[0:0] = [p for p in os.environ.get('PYTHONPATH', '').split(os.pathsep) if p and p not in sys.path]" -Encoding ascii
 
   # ------------------------------------------------------------ release (signed)
   Say "Downloading the bridge from $Server"
