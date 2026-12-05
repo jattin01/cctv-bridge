@@ -1,0 +1,36 @@
+# Builds the Android app (portal viewer + phone camera for "Share camera"; also starts in TV mode on Android TV).
+# Debug-signed test APK as a build artifact - not published to any store.
+name: android app
+
+on:
+  push:
+    branches: [main]
+    paths: ["android/**", ".github/workflows/android.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: "17" }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: "8.11.1" }
+      - name: build
+        working-directory: android
+        env:
+          APP_VERSION_CODE: ${{ github.run_number }}
+          APP_VERSION_NAME: 1.0.${{ github.run_number }}
+        run: gradle --no-daemon assembleDebug
+      - name: rename
+        run: cp android/app/build/outputs/apk/debug/app-debug.apk "CCTV-1.0.${{ github.run_number }}-test.apk"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CCTV-android-1.0.${{ github.run_number }}-test
+          path: CCTV-*-test.apk
+          retention-days: 30
