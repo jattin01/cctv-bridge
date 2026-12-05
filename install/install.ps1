@@ -101,7 +101,8 @@ set PYTHONPATH=$App\versions\%V%
 `$ErrorActionPreference = 'SilentlyContinue'
 Stop-ScheduledTask -TaskName '$Task'; Unregister-ScheduledTask -TaskName '$Task' -Confirm:`$false
 Get-CimInstance Win32_Process -Filter "Name='python.exe'" | Where-Object { `$_.CommandLine -like '*CCTVBridge*' } | ForEach-Object { Stop-Process -Id `$_.ProcessId -Force }
-Remove-Item '$App' -Recurse -Force
+Start-Sleep 3
+foreach (`$i in 1..5) { Remove-Item '$App' -Recurse -Force; if (-not (Test-Path '$App')) { break }; Start-Sleep 3 }
 Remove-Item "`$env:ProgramData\Microsoft\Windows\Start Menu\Programs\CCTV Bridge.url" -Force
 Write-Host 'CCTV Bridge removed. Its data (pairing, log) is in $Data - delete that folder to remove it too.'
 Write-Host 'Also remove the bridge in the portal (Bridges -> Remove).'
