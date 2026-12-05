@@ -100,7 +100,7 @@ class Tray:
 
     def open_portal(self) -> None:
         if self.portal():
-            webbrowser.open(self.portal() + "/#/bridges")
+            webbrowser.open(self.portal() + "/#/cameras")
 
     def loop(self) -> None:
         last = None
