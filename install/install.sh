@@ -34,7 +34,9 @@ OS="$(uname -s)"
 if [ "$OS" = "Darwin" ]; then
   APP=/usr/local/cctv-bridge
   DATA="/Library/Application Support/CCTVBridge"
-  RUNUSER="${SUDO_USER:-root}"
+  # root: macOS lets only root launchd daemons reach the local network without a Local Network prompt
+  # (a daemon running as a normal user is silently blocked and finds no cameras)
+  RUNUSER=root
   PLIST=/Library/LaunchDaemons/org.cctvbridge.agent.plist
 elif [ "$OS" = "Linux" ]; then
   APP=/opt/cctv-bridge
