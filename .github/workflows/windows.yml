@@ -46,6 +46,7 @@ jobs:
           Get-ChildItem dist | Format-Table Name, Length
 
       - name: test install (no pairing code)
+        id: install
         shell: pwsh
         run: |
           $exe = Get-ChildItem windows\dist\CCTVBridgeSetup-*.exe | Select-Object -First 1
@@ -88,11 +89,16 @@ jobs:
           if (-not $q.WaitForExit(300000)) { Write-Host "::error::uninstall did not finish in 5 minutes"; exit 1 }
           # the Inno uninstaller re-starts itself from TEMP, so wait for its result instead of the process
           foreach ($i in 1..36) { if (-not (Get-ScheduledTask -TaskName "CCTV Bridge" -ErrorAction SilentlyContinue) -and -not (Test-Path "$env:ProgramFiles\CCTVBridge")) { break }; Start-Sleep 5 }
-          if (Get-ScheduledTask -TaskName "CCTV Bridge" -ErrorAction SilentlyContinue) { Write-Error "service task still there"; exit 1 }
-          if (Test-Path "$env:ProgramFiles\CCTVBridge") { Write-Error "program folder still there"; exit 1 }
+          $left = @()
+          if (Get-ScheduledTask -TaskName "CCTV Bridge" -ErrorAction SilentlyContinue) { $left += "service task" }
+          if (Test-Path "$env:ProgramFiles\CCTVBridge") { $left += "program folder: " + ((Get-ChildItem "$env:ProgramFiles\CCTVBridge" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 8 | ForEach-Object FullName) -join ", ") }
+          if (Test-Path "$env:ProgramFiles\CCTVBridge Tray") { $left += "tray folder" }
+          $procs = (Get-CimInstance Win32_Process -Filter "Name like 'python%' or Name='CCTVBridgeTray.exe'" | ForEach-Object { $_.Name + " " + $_.CommandLine }) -join " | "
+          if ($left) { Write-Host ("::error title=uninstall left::" + ($left -join "; ") + " || processes: " + $procs); exit 1 }
           Write-Host "uninstall OK"
 
       - uses: actions/upload-artifact@v4
+        if: always() && steps.install.outcome == 'success'
         with:
           name: CCTVBridgeSetup-${{ steps.v.outputs.version }}-unsigned
           path: windows/dist/CCTVBridgeSetup-*.exe
