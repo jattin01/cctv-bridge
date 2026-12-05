@@ -149,7 +149,8 @@ begin
   Cmd := '-NoProfile -ExecutionPolicy Bypass -Command "$env:PSModulePath = [Environment]::GetEnvironmentVariable(''PSModulePath'', ''Machine''); ' +
          'Start-Transcript -Path ''' + LogFile + ''' -Force | Out-Null; ' +
          '[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; ' +
-         '$rc = 0; try { iex ((New-Object Net.WebClient).DownloadString(''' + Url + ''')) } ' +
+         '$s = $null; foreach ($i in 1..4) { try { $s = (New-Object Net.WebClient).DownloadString(''' + Url + '''); break } catch { Write-Host $_; Start-Sleep 10 } }; ' +
+         '$rc = 0; try { if (-not $s) { throw ''Portal not reachable'' }; iex $s } ' +
          'catch { Write-Host $_; $rc = 1 }; Stop-Transcript | Out-Null; exit $rc"';
   if WizardSilent then Show := SW_HIDE else Show := SW_SHOWNORMAL;
   WizardForm.StatusLabel.Caption := 'Installing the bridge service (downloads about 60 MB, a few minutes)...';
