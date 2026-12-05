@@ -15,6 +15,7 @@ permissions:
 jobs:
   build:
     runs-on: windows-latest
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -48,7 +49,9 @@ jobs:
         shell: pwsh
         run: |
           $exe = Get-ChildItem windows\dist\CCTVBridgeSetup-*.exe | Select-Object -First 1
-          $p = Start-Process $exe.FullName -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/LOG=$env:RUNNER_TEMP\setup.log" -Wait -PassThru
+          # wait for setup itself only (Start-Process -Wait would also wait for the browser the installer opens)
+          $p = Start-Process $exe.FullName -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/LOG=$env:RUNNER_TEMP\setup.log" -PassThru
+          if (-not $p.WaitForExit(900000)) { Write-Host "::error::setup did not finish in 15 minutes"; exit 1 }
           Write-Host "setup exit code $($p.ExitCode)"
           $ok = $false
           foreach ($i in 1..24) {
@@ -81,7 +84,8 @@ jobs:
         shell: pwsh
         run: |
           $u = Get-ChildItem "$env:ProgramFiles\CCTVBridge Tray\unins*.exe" | Select-Object -First 1
-          Start-Process $u.FullName -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -Wait
+          $q = Start-Process $u.FullName -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -PassThru
+          if (-not $q.WaitForExit(300000)) { Write-Host "::error::uninstall did not finish in 5 minutes"; exit 1 }
           Start-Sleep 5
           if (Get-ScheduledTask -TaskName "CCTV Bridge" -ErrorAction SilentlyContinue) { Write-Error "service task still there"; exit 1 }
           if (Test-Path "$env:ProgramFiles\CCTVBridge") { Write-Error "program folder still there"; exit 1 }
