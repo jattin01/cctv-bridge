@@ -1,6 +1,7 @@
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
+    id("com.chaquo.python")
 }
 
 android {
@@ -14,6 +15,8 @@ android {
         versionName = System.getenv("APP_VERSION_NAME") ?: "1.0.0"
         // portal address; change for another installation
         buildConfigField("String", "PORTAL_URL", "\"${System.getenv("PORTAL_URL") ?: "https://cctv-agent.welovegoogle.ai"}\"")
+        // phones (arm64) + the emulator; the bridge's Python packages and FFmpeg exist for these
+        ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
     }
     buildFeatures { buildConfig = true }
     compileOptions {
@@ -21,6 +24,31 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     kotlinOptions { jvmTarget = "17" }
+    // FFmpeg is a program (libffmpeg.so in jniLibs): it must be unpacked to run it
+    packaging { jniLibs { useLegacyPackaging = true } }
+}
+
+// The bridge (Python, same code as on a PC) runs inside the app: copy it from the repository at build time.
+val syncBridge by tasks.registering(Sync::class) {
+    from(rootProject.file("../cctvbridge")) { exclude("**/__pycache__/**") }
+    into(layout.buildDirectory.dir("bridge-python/cctvbridge"))
+}
+tasks.named("preBuild") { dependsOn(syncBridge) }
+
+chaquopy {
+    defaultConfig {
+        version = "3.10"
+        pip {
+            install("opencv-python-headless==4.5.1.48")
+            install("numpy==1.26.2")
+            install("requests")
+            install("cryptography==42.0.8")
+            install("psutil")
+        }
+    }
+    sourceSets {
+        getByName("main") { srcDir(layout.buildDirectory.dir("bridge-python")) }
+    }
 }
 
 dependencies {

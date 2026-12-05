@@ -22,7 +22,10 @@ class Unauthorized(ApiError):
 
 
 def system_info() -> dict:
-    return {"host": socket.gethostname()[:120], "os": f"{platform.system()} {platform.release()}"[:60],
+    import os
+    # the Android app says what it runs on (Python there only sees "Linux" and the host name "localhost")
+    return {"host": (os.environ.get("CCTV_BRIDGE_HOST") or socket.gethostname())[:120],
+            "os": (os.environ.get("CCTV_BRIDGE_OS") or f"{platform.system()} {platform.release()}")[:60],
             "arch": platform.machine()[:30], "version": __version__}
 
 
@@ -35,7 +38,8 @@ class Portal:
         self.url = server.rstrip("/")
         self.s = requests.Session()
         self.s.mount("https://", HTTPAdapter(pool_connections=4, pool_maxsize=32))
-        self.s.headers["User-Agent"] = f"cctv-bridge/{__version__} ({platform.system()}; {platform.machine()})"
+        osname = "Android" if "android" in system_info()["os"].lower() else platform.system()
+        self.s.headers["User-Agent"] = f"cctv-bridge/{__version__} ({osname}; {platform.machine()})"
         if token:
             self.s.headers["X-Bridge-Token"] = token
 

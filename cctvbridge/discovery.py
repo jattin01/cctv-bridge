@@ -19,7 +19,8 @@ RTSP_PORTS = {554, 8554, 5543}
 
 def local_ips() -> list[str]:
     """IPv4 addresses of this machine on private networks (the one with the default route first)."""
-    out = []
+    import os
+    out = [ip.strip() for ip in os.environ.get("CCTV_BRIDGE_LAN_IPS", "").split(",") if ip.strip()]   # Android app: Wi-Fi address
     t = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         t.connect(("192.0.2.1", 80))                    # TEST-NET: no packet is sent, only the route is chosen

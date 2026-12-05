@@ -1,0 +1,35 @@
+# Bridge tests: compile everything and check the FFmpeg-program path (used by the Android app, where OpenCV has
+# no FFmpeg) against HTTP video and a real RTSP stream (MediaMTX + an ffmpeg test picture).
+name: bridge tests
+
+on:
+  push:
+    branches: [main]
+    paths: ["cctvbridge/**", "tests/**", ".github/workflows/bridge.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.10" }
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg >/dev/null
+      - run: python -m pip install -q -r requirements.txt pytest
+      - run: python -m compileall -q cctvbridge launcher
+      - name: RTSP test server
+        run: |
+          curl -fsSL https://github.com/bluenviron/mediamtx/releases/download/v1.9.3/mediamtx_v1.9.3_linux_amd64.tar.gz | tar xz mediamtx mediamtx.yml
+          ./mediamtx >/tmp/mtx.log 2>&1 &
+          sleep 2
+          ffmpeg -hide_banner -loglevel error -re -f lavfi -i testsrc=size=640x360:rate=15 -c:v libx264 -preset ultrafast -tune zerolatency \
+            -g 15 -f rtsp rtsp://127.0.0.1:8554/cam >/tmp/push.log 2>&1 &
+          sleep 4
+          cat /tmp/push.log
+      - run: python -m pytest -q tests
+        env: { RTSP_TEST_URL: "rtsp://127.0.0.1:8554/cam" }

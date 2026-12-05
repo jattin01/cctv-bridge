@@ -1,11 +1,12 @@
-# Builds the Android app (portal viewer + phone camera for "Share camera"; also starts in TV mode on Android TV).
+# Builds the Android app (portal viewer + phone camera for "Share camera" + the camera bridge running on the phone;
+# also starts in TV mode on Android TV).
 # Debug-signed test APK: build artifact + CCTV-Android.apk on the "latest" release (stable download link). Not in any store.
 name: android app
 
 on:
   push:
     branches: [main]
-    paths: ["android/**", ".github/workflows/android.yml"]
+    paths: ["android/**", "cctvbridge/**", "tests/**", ".github/workflows/android.yml"]
   workflow_dispatch:
 
 permissions:
@@ -17,6 +18,37 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5          # Chaquopy compiles the bridge's Python with the same version
+        with: { python-version: "3.10" }
+      - name: FFmpeg for the bridge (cached)
+        id: ffcache
+        uses: actions/cache@v4
+        with:
+          path: android/app/src/main/jniLibs
+          key: ffmpeg-${{ hashFiles('android/ffmpeg/build.sh') }}
+      - name: build FFmpeg (Android arm64 + x86_64)
+        if: steps.ffcache.outputs.cache-hit != 'true'
+        env: { FFMPEG_WORK: /tmp/ffwork }
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          mkdir -p /tmp/ffwork
+          android/ffmpeg/build.sh arm64-v8a android/app/src/main/jniLibs/arm64-v8a/libffmpeg.so
+          android/ffmpeg/build.sh x86_64 android/app/src/main/jniLibs/x86_64/libffmpeg.so
+      - name: test the same FFmpeg features on this machine (RTSP + HTTP)
+        env: { FFMPEG_WORK: /tmp/ffwork }
+        run: |
+          mkdir -p /tmp/ffwork
+          android/ffmpeg/build.sh host /tmp/ffhost/ffmpeg
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg >/dev/null
+          python -m pip install -q -r requirements.txt pytest
+          curl -fsSL https://github.com/bluenviron/mediamtx/releases/download/v1.9.3/mediamtx_v1.9.3_linux_amd64.tar.gz | tar xz mediamtx mediamtx.yml
+          ./mediamtx >/tmp/mtx.log 2>&1 &
+          sleep 2
+          ffmpeg -hide_banner -loglevel error -re -f lavfi -i testsrc=size=640x360:rate=15 -c:v libx264 -preset ultrafast -tune zerolatency \
+            -g 15 -f rtsp rtsp://127.0.0.1:8554/cam >/tmp/push.log 2>&1 &
+          sleep 4
+          # the pipe tests use $CCTV_FFMPEG = the small build (the system ffmpeg only makes the test clip / stream)
+          PIPE_FFMPEG=/tmp/ffhost/ffmpeg RTSP_TEST_URL=rtsp://127.0.0.1:8554/cam python -m pytest -q tests
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: "17" }
       - uses: gradle/actions/setup-gradle@v4
@@ -34,6 +66,10 @@ jobs:
           name: CCTV-android-1.0.${{ github.run_number }}-test
           path: CCTV-*-test.apk
           retention-days: 30
+      - name: APK contents (bridge inside)
+        run: |
+          unzip -l CCTV-*-test.apk | grep -E "libffmpeg.so|chaquopy|assets/chaquopy/app.imy" | head -20
+          unzip -l CCTV-*-test.apk | grep -q "arm64-v8a/libffmpeg.so"
       - name: publish (stable download link)
         if: github.ref == 'refs/heads/main'
         env: { GH_TOKEN: "${{ github.token }}" }

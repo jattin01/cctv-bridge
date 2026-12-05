@@ -1,4 +1,7 @@
-"""Built-in connectors (OpenCV + FFmpeg inside opencv-python-headless; nothing else to install)."""
+"""Built-in connectors (OpenCV + FFmpeg inside opencv-python-headless; nothing else to install).
+
+Where OpenCV has no FFmpeg (the Android app), RTSP / HTTP video comes from an FFmpeg program instead
+($CCTV_FFMPEG): it writes JPEG pictures to a pipe at the wanted rate."""
 from __future__ import annotations
 
 import os
@@ -14,6 +17,88 @@ def _cv2():
     return cv2
 
 
+_CV_FFMPEG: bool | None = None
+
+
+def _cv_has_ffmpeg() -> bool:
+    global _CV_FFMPEG
+    if _CV_FFMPEG is None:
+        try:
+            import re
+            m = re.search(r"FFMPEG:\s*(\w+)", _cv2().getBuildInformation())
+            _CV_FFMPEG = bool(m and m.group(1).upper() == "YES")
+        except Exception:  # noqa: BLE001
+            _CV_FFMPEG = False
+    return _CV_FFMPEG
+
+
+def _ffmpeg_program() -> str:
+    p = os.environ.get("CCTV_FFMPEG", "")
+    return p if p and os.access(p, os.X_OK) else ""
+
+
+def _use_pipe() -> bool:
+    return not _cv_has_ffmpeg() and bool(_ffmpeg_program())
+
+
+def _pipe_frames(source: str, opts: dict, stop, rtsp: bool, open_error: str):
+    """FFmpeg program -> JPEG pictures on stdout -> decoded frames (stalls and stop end the program)."""
+    import subprocess
+    import threading
+    import numpy as np
+    cv2 = _cv2()
+    fps = max(0.2, float(opts.get("fps", 3)))
+    cmd = [_ffmpeg_program(), "-hide_banner", "-loglevel", "error", "-nostdin"]
+    if rtsp:
+        cmd += ["-rtsp_transport", str(opts.get("transport", "tcp"))]
+    cmd += ["-timeout", str(int(opts.get("read_sec", 8)) * 1_000_000), "-i", source,
+            "-an", "-vf", f"fps={fps:g}", "-q:v", "4", "-f", "image2pipe", "-c:v", "mjpeg", "pipe:1"]
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, bufsize=0)
+    state = {"last": time.time(), "got": False}
+    first_wait = int(opts.get("connect_sec", 8)) + int(opts.get("read_sec", 8))
+
+    def watchdog():
+        while p.poll() is None:
+            limit = MAX_SILENT_SEC if state["got"] else first_wait
+            if stop.is_set() or time.time() - state["last"] > limit:
+                p.kill()
+                return
+            time.sleep(0.5)
+    threading.Thread(target=watchdog, daemon=True, name="ffmpeg-watch").start()
+    buf = b""
+    try:
+        while not stop.is_set():
+            chunk = p.stdout.read(65536)
+            if not chunk:
+                break
+            buf += chunk
+            while True:
+                a = buf.find(b"\xff\xd8")
+                b = buf.find(b"\xff\xd9", a + 2) if a >= 0 else -1
+                if a < 0 or b < 0:
+                    if a > 0:
+                        buf = buf[a:]
+                    if len(buf) > 8_000_000:
+                        buf = b""
+                    break
+                jpg, buf = buf[a:b + 2], buf[b + 2:]
+                img = cv2.imdecode(np.frombuffer(jpg, np.uint8), cv2.IMREAD_COLOR)
+                if img is not None:
+                    state["last"], state["got"] = time.time(), True
+                    yield img
+        if stop.is_set():
+            return
+        err = (p.stderr.read() or b"").decode("utf-8", "replace").strip().splitlines()
+        tail = err[-1][:160] if err else ""
+        if not state["got"]:
+            raise SourceError(open_error + (f" - {tail}" if tail else ""))
+        raise SourceError("the camera stopped sending pictures" + (f" - {tail}" if tail else ""))
+    finally:
+        if p.poll() is None:
+            p.kill()
+        p.wait()
+
+
 class Rtsp:
     name = "rtsp"
 
@@ -21,6 +106,9 @@ class Rtsp:
         return source.lower().startswith(("rtsp://", "rtsps://"))
 
     def frames(self, source: str, opts: dict, stop):
+        if _use_pipe():
+            yield from _pipe_frames(source, opts, stop, True, "the camera did not answer (address, port, login or RTSP turned off)")
+            return
         cv2 = _cv2()
         transport = opts.get("transport", "tcp")
         os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = f"rtsp_transport;{transport}"       # timeouts: CAP_PROP_* below
@@ -37,6 +125,9 @@ class HttpStream:
         return s.startswith(("http://", "https://")) and not s.split("?")[0].endswith((".jpg", ".jpeg", ".cgi"))
 
     def frames(self, source: str, opts: dict, stop):
+        if _use_pipe():
+            yield from _pipe_frames(source, opts, stop, False, "the stream could not be opened")
+            return
         cv2 = _cv2()
         cap = cv2.VideoCapture(source, cv2.CAP_FFMPEG, [cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, int(opts.get("connect_sec", 8)) * 1000,
                                                        cv2.CAP_PROP_READ_TIMEOUT_MSEC, int(opts.get("read_sec", 8)) * 1000])

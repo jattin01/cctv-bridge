@@ -10,11 +10,15 @@ import android.content.pm.PackageManager
 import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
+import android.os.Build
 import android.os.Environment
+import android.os.PowerManager
+import android.provider.Settings
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
 import android.webkit.URLUtil
 import android.webkit.ValueCallback
@@ -42,6 +46,45 @@ class MainActivity : ComponentActivity() {
     private var pendingPermission: PermissionRequest? = null
     private var fileCallback: ValueCallback<Array<Uri>>? = null
     private var fullscreen: View? = null
+    @Volatile private var currentUrl: String = ""
+
+    private val askNotify = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
+
+    /** For the portal's "Install a bridge -> This Android phone": switch the bridge on with the 6-digit code. */
+    inner class AppBridge {
+        private fun fromPortal() = isPortal(Uri.parse(currentUrl))
+
+        @JavascriptInterface
+        fun bridgeStart(code: String): String {
+            if (!fromPortal()) return "refused"
+            if (!Regex("^[0-9A-Za-z-]{6,12}$").matches(code)) return "bad code"
+            runOnUiThread {
+                if (Build.VERSION.SDK_INT >= 33) askNotify.launch(Manifest.permission.POST_NOTIFICATIONS)
+                askBatteryExemption()
+                BridgeService.start(this@MainActivity, code)
+            }
+            return "ok"
+        }
+
+        @JavascriptInterface
+        fun bridgeStatus(): String = if (fromPortal()) BridgeService.status(this@MainActivity) else "{}"
+
+        @JavascriptInterface
+        fun bridgeStop(): String {
+            if (!fromPortal()) return "refused"
+            runOnUiThread { BridgeService.stop(this@MainActivity) }
+            return "ok"
+        }
+    }
+
+    @SuppressLint("BatteryLife")
+    private fun askBatteryExemption() {
+        val pm = getSystemService(POWER_SERVICE) as PowerManager
+        if (pm.isIgnoringBatteryOptimizations(packageName)) return
+        try {
+            startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName")))
+        } catch (_: ActivityNotFoundException) { }
+    }
 
     private val askCamera = registerForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
         val req = pendingPermission ?: return@registerForActivityResult
@@ -81,7 +124,18 @@ class MainActivity : ComponentActivity() {
             userAgentString = "$userAgentString CCTVPortalApp/${BuildConfig.VERSION_NAME}"
         }
 
+        web.addJavascriptInterface(AppBridge(), "CCTVApp")
+        if (BridgeService.isOn(this)) BridgeService.start(this, null)      // keep the phone's bridge running
+
         web.webViewClient = object : WebViewClient() {
+            override fun onPageStarted(view: WebView, url: String?, favicon: android.graphics.Bitmap?) {
+                currentUrl = url ?: ""
+            }
+
+            override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) {
+                currentUrl = url ?: currentUrl
+            }
+
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                 val u = request.url
                 if (isPortal(u)) return false
