@@ -1,5 +1,5 @@
 # Builds the Android app (portal viewer + phone camera for "Share camera"; also starts in TV mode on Android TV).
-# Debug-signed test APK as a build artifact - not published to any store.
+# Debug-signed test APK: build artifact + CCTV-Android.apk on the "latest" release (stable download link). Not in any store.
 name: android app
 
 on:
@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   apk:
@@ -34,3 +34,11 @@ jobs:
           name: CCTV-android-1.0.${{ github.run_number }}-test
           path: CCTV-*-test.apk
           retention-days: 30
+      - name: publish (stable download link)
+        if: github.ref == 'refs/heads/main'
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          cp CCTV-*-test.apk CCTV-Android.apk
+          gh release view latest >/dev/null 2>&1 || gh release create latest --target main --title "CCTV downloads" \
+            --notes "Bridge setup for Windows (CCTVBridgeSetup.exe) and Mac (CCTVBridge.pkg), and the Android app (CCTV-Android.apk). Built by GitHub Actions from this repository." || true
+          gh release upload latest CCTV-Android.apk --clobber

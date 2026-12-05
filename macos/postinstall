@@ -1,0 +1,48 @@
+#!/bin/bash
+# CCTV Bridge for Mac (.pkg, open source, Apache-2.0). Runs as root after the package is installed:
+#  1. puts its own Python in /usr/local/cctv-bridge/python (checked with SHA-256; no Xcode tools needed),
+#  2. runs the portal's normal install script (bridge service, starts at boot),
+#  3. opens the bridge page (http://localhost:47652) so the person types the 6-digit code from the portal.
+set -u
+PORTAL="__PORTAL__"
+LOG=/var/log/cctv-bridge-install.log
+exec >>"$LOG" 2>&1
+echo "== $(date) CCTV Bridge package install (portal $PORTAL)"
+
+APP=/usr/local/cctv-bridge
+PYDIR="$APP/python"
+PYBASE="https://github.com/astral-sh/python-build-standalone/releases/download/20261201"
+if [ "$(uname -m)" = "arm64" ]; then
+  PYFILE="cpython-3.12.16%2B20261201-aarch64-apple-darwin-install_only.tar.gz"
+  PYSHA="0e261d16dc690890b864c7e4895dd353b2b90d53177822ad3c16c5949e1417c2"
+else
+  PYFILE="cpython-3.12.16%2B20261201-x86_64-apple-darwin-install_only.tar.gz"
+  PYSHA="5f511089f588c511ed3c26bbbc1de5047dcbead229d2a715160f4dd159c0180e"
+fi
+if [ ! -x "$PYDIR/bin/python3" ]; then
+  mkdir -p "$APP"
+  tmp="$(mktemp -d)"
+  ok=0
+  for i in 1 2 3; do
+    if curl -fsSL "$PYBASE/$PYFILE" -o "$tmp/py.tgz" && [ "$(shasum -a 256 "$tmp/py.tgz" | cut -d' ' -f1)" = "$PYSHA" ]; then ok=1; break; fi
+    echo "Python download failed or checksum wrong (try $i)"; sleep 5
+  done
+  [ "$ok" = 1 ] || { echo "could not get Python"; rm -rf "$tmp"; exit 1; }
+  tar -xzf "$tmp/py.tgz" -C "$tmp" && rm -rf "$PYDIR" && mv "$tmp/python" "$PYDIR"
+  rm -rf "$tmp"
+fi
+export PATH="$PYDIR/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+script=""
+for i in 1 2 3 4; do script="$(curl -fsSL "$PORTAL/api/bridge/install.sh")" && break; echo "install script download failed (try $i)"; sleep 10; done
+[ -n "$script" ] || { echo "could not download the install script"; exit 1; }
+printf '%s\n' "$script" | bash || { echo "install script failed"; exit 1; }
+
+# open the bridge page for the person at this Mac (to type the pairing code)
+for i in $(seq 1 30); do curl -fs -H "Host: localhost" http://127.0.0.1:47652/api/status >/dev/null && break; sleep 2; done
+U="$(stat -f%Su /dev/console)"
+if [ -n "$U" ] && [ "$U" != "root" ] && [ "${CCTV_NO_OPEN:-0}" != "1" ] && [ ! -f /tmp/cctv-no-open ]; then
+  launchctl asuser "$(id -u "$U")" sudo -u "$U" open "http://localhost:47652/" || true
+fi
+echo "== done"
+exit 0

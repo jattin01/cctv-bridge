@@ -104,7 +104,7 @@ procedure InitializeWizard;
 begin
   PortalPage := CreateInputQueryPage(wpLicense, 'Connect to your CCTV portal',
     'Where should this bridge send the cameras?',
-    'Portal -> Bridges -> Add bridge shows a 6-digit pairing code (valid 15 minutes). ' +
+    'Portal -> My cameras -> Install a bridge shows a 6-digit pairing code (valid 15 minutes). ' +
     'Leave the code empty to get a code from the bridge instead and type it into the portal.');
   PortalPage.Add('Portal address:', False);
   PortalPage.Add('Pairing code (optional):', False);

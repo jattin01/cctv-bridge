@@ -1,6 +1,6 @@
 # Builds the Windows setup (CCTVBridgeSetup-<version>.exe: tray icon + service installer), installs it on the runner
 # as a test (bridge starts and answers on its local status page), uninstalls it, and keeps the .exe as a build artifact.
-# Not published as a release; code signing is added once a certificate exists.
+# Published on the "latest" release as CCTVBridgeSetup.exe (stable download link); code signing is added once a certificate exists.
 name: windows setup
 
 on:
@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
@@ -103,3 +103,13 @@ jobs:
           name: CCTVBridgeSetup-${{ steps.v.outputs.version }}-unsigned
           path: windows/dist/CCTVBridgeSetup-*.exe
           retention-days: 30
+
+      - name: publish (stable download link)
+        if: github.ref == 'refs/heads/main' && steps.install.outcome == 'success'
+        shell: bash
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          cp windows/dist/CCTVBridgeSetup-*.exe CCTVBridgeSetup.exe
+          gh release view latest >/dev/null 2>&1 || gh release create latest --target main --title "CCTV downloads" \
+            --notes "Bridge setup for Windows (CCTVBridgeSetup.exe) and Mac (CCTVBridge.pkg), and the Android app (CCTV-Android.apk). Built by GitHub Actions from this repository." || true
+          gh release upload latest CCTVBridgeSetup.exe --clobber

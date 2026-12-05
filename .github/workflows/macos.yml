@@ -1,0 +1,59 @@
+# Builds the Mac installer (CCTVBridge.pkg): no Terminal needed - it installs the bridge service and opens the bridge
+# page where the 6-digit code from the portal is typed. Installs it on the runner as a test, removes it again, then
+# publishes it on the "latest" release (stable download link). Not signed / notarized yet (needs an Apple Developer ID).
+name: mac installer
+
+on:
+  push:
+    branches: [main]
+    paths: ["macos/**", "install/install.sh", ".github/workflows/macos.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  pkg:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    env:
+      PORTAL: https://cctv-agent.welovegoogle.ai
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: build
+        run: |
+          V=$(python3 -c "import re;print(re.search(r'__version__\s*=\s*[\"\']([^\"\']+)', open('cctvbridge/__init__.py').read())[1])")
+          mkdir -p build/scripts
+          sed "s#__PORTAL__#$PORTAL#" macos/postinstall > build/scripts/postinstall
+          chmod +x build/scripts/postinstall
+          bash -n build/scripts/postinstall
+          pkgbuild --nopayload --scripts build/scripts --identifier org.cctvbridge.installer --version "$V" CCTVBridge.pkg
+          ls -l CCTVBridge.pkg
+
+      - name: test install
+        run: |
+          touch /tmp/cctv-no-open
+          sudo installer -pkg CCTVBridge.pkg -target / || { sudo tail -60 /var/log/cctv-bridge-install.log; exit 1; }
+          sudo tail -25 /var/log/cctv-bridge-install.log
+          test -x /usr/local/cctv-bridge/python/bin/python3
+          ok=0
+          for i in $(seq 1 24); do
+            if s=$(curl -fs -H "Host: localhost" http://127.0.0.1:47652/api/status); then ok=1; break; fi; sleep 5
+          done
+          [ "$ok" = 1 ] || { echo "::error::bridge page did not answer"; sudo tail -40 "/Library/Application Support/CCTVBridge/launcher.log"; exit 1; }
+          echo "$s" | python3 -c "import sys,json; d=json.load(sys.stdin); print('bridge', d['version'], 'paired', d['paired'], d['message'])"
+
+      - name: test uninstall
+        run: |
+          curl -fsSL "$PORTAL/api/bridge/install.sh" | sudo bash -s -- --uninstall --purge
+          test ! -e /usr/local/cctv-bridge
+          ! curl -fs -H "Host: localhost" http://127.0.0.1:47652/api/status
+
+      - name: publish (stable download link)
+        if: github.ref == 'refs/heads/main'
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          gh release view latest >/dev/null 2>&1 || gh release create latest --target main --title "CCTV downloads" \
+            --notes "Bridge setup for Windows (CCTVBridgeSetup.exe) and Mac (CCTVBridge.pkg), and the Android app (CCTV-Android.apk). Built by GitHub Actions from this repository." || true
+          gh release upload latest CCTVBridge.pkg --clobber
