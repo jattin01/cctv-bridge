@@ -87,9 +87,12 @@ class BridgeService : Service() {
             val mod = Python.getInstance().getModule("cctvbridge.android")
             val home = File(filesDir, "bridge").apply { mkdirs() }.absolutePath
             val ffmpeg = File(applicationInfo.nativeLibraryDir, "libffmpeg.so").let { if (it.canExecute()) it.absolutePath else "" }
-            val name = Settings.Global.getString(contentResolver, Settings.Global.DEVICE_NAME)
+            val name = Settings.Global.getString(contentResolver, Settings.Global.DEVICE_NAME)?.takeIf { it.isNotBlank() }
                 ?: "${Build.MANUFACTURER} ${Build.MODEL}"
-            mod.callAttr("start", home, BuildConfig.PORTAL_URL, "Android ${Build.VERSION.RELEASE} (${Build.MODEL})",
+            // "Android 17 (samsung SM-S948B)": the portal shows it as "Android 17 · Samsung Galaxy S26 Ultra"
+            val model = if (Build.MODEL.startsWith(Build.MANUFACTURER, ignoreCase = true)) Build.MODEL
+                        else "${Build.MANUFACTURER} ${Build.MODEL}"
+            mod.callAttr("start", home, BuildConfig.PORTAL_URL, "Android ${Build.VERSION.RELEASE} ($model)".take(60),
                 name, ffmpeg, wifiAddresses(), code ?: "")
             lastError = ""
             watch(mod)
@@ -121,16 +124,26 @@ class BridgeService : Service() {
         }, "bridge-watch").apply { isDaemon = true }.start()
     }
 
+    /** "192.168.1.23/24/wifi,10.71.4.9/30/mobile": the phone's addresses with their network size and kind, so the
+     *  scan knows what to look at (Wi-Fi / Ethernet) and can say why nothing was found (only mobile data). */
     private fun wifiAddresses(): String {
         val cm = getSystemService(ConnectivityManager::class.java) ?: return ""
         val out = mutableListOf<String>()
         for (n in cm.allNetworks) {
             val caps = cm.getNetworkCapabilities(n) ?: continue
-            if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) && !caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) continue
+            val kind = when {
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ethernet"
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "mobile"
+                else -> continue
+            }
             val lp: LinkProperties = cm.getLinkProperties(n) ?: continue
-            lp.linkAddresses.map { it.address }.filterIsInstance<Inet4Address>().forEach { out += it.hostAddress ?: "" }
+            lp.linkAddresses.filter { it.address is Inet4Address }.forEach {
+                val ip = it.address.hostAddress ?: ""
+                if (ip.isNotBlank()) out += "$ip/${it.prefixLength}/$kind"
+            }
         }
-        return out.filter { it.isNotBlank() }.joinToString(",")
+        return out.joinToString(",")
     }
 
     @Suppress("DEPRECATION")

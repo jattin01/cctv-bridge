@@ -3,7 +3,7 @@
     cctv-bridge run [--server URL] [--console]   run the agent (the service does this)
     cctv-bridge pair CODE [--server URL]         pair with a 6-digit code from the portal
     cctv-bridge status                           show what the running bridge is doing
-    cctv-bridge scan                             find cameras on this network and print them
+    cctv-bridge scan [--json]                    find cameras on this network and print them (+ what was scanned)
     cctv-bridge test URL                         try to read one picture from an RTSP / HTTP address
     cctv-bridge doctor                           check this machine (network, portal, FFmpeg)
     cctv-bridge forget                           unpair (a new code is needed afterwards)
@@ -27,7 +27,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("code")
     p.add_argument("--server")
     sub.add_parser("status")
-    sub.add_parser("scan")
+    sub.add_parser("scan").add_argument("--json", action="store_true", help="also print the scan diagnostics as JSON")
     t = sub.add_parser("test")
     t.add_argument("url")
     sub.add_parser("doctor")
@@ -71,9 +71,19 @@ def main(argv: list[str] | None = None) -> int:
     if a.cmd == "scan":
         from . import discovery
         from .agent import BUILTIN_SETTINGS
-        for f in discovery.scan(BUILTIN_SETTINGS, progress=print):
+        found, diag = discovery.scan_with_diag(BUILTIN_SETTINGS, progress=print)
+        for f in found:
             print(f"{f['host']:<16} {f['kind']:<6} onvif={'yes' if f['onvif'] else 'no ':<3} "
                   f"make={','.join(f['guess']) or '?':<12} ports={f['ports']}")
+        print(diag["summary"])
+        for p in diag["problems"]:
+            print("!", p["text"])
+        if diag["others"]:
+            print("Other devices that answered (not cameras):")
+            for o in diag["others"]:
+                print(f"  {o['host']:<16} ports={o['ports']} {o.get('name') or ''}")
+        if a.json:
+            print(json.dumps(diag, indent=1))
         return 0
     if a.cmd == "test":
         from .connectors import default_registry

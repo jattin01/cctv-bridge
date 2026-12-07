@@ -38,7 +38,7 @@ pre{white-space:pre-wrap;font-size:12px;max-height:320px;overflow:auto;backgroun
 <label>Portal<br><input id="server" size="34"></label><button onclick="pair()">Pair</button></div><p id="pmsg" class="m"></p></div>
 <div class="card"><h2>Cameras being sent</h2><table id="cams"></table></div>
 <div class="card"><h2>Found on this network</h2><p class="m">Add them in the portal: Devices → Add device → through this bridge.</p>
-<button onclick="post('/api/scan').then(load)">Scan now</button><table id="found"></table></div>
+<button onclick="post('/api/scan').then(load)">Scan now</button><p id="diag" class="m"></p><table id="found"></table></div>
 <div class="card"><h2>Log</h2><pre id="log"></pre></div></main><script>
 const H={'X-CCTV-Bridge':'1','Content-Type':'application/json'};
 const post=(u,b)=>fetch(u,{method:'POST',headers:H,body:JSON.stringify(b||{})}).then(r=>r.json());
@@ -50,6 +50,7 @@ status.innerHTML=d.paired?`<h2>${esc(d.bridge_id)} · site “${esc(d.site)}”<
 pair.hidden=d.paired;if(!server.value)server.value=d.server;
 cams.innerHTML='<tr><th>Camera</th><th>State</th><th>fps</th><th>sent</th></tr>'+d.cameras.map(c=>`<tr><td>${esc(c.name)}</td><td class="${c.ok?'ok':'bad'}">${c.ok?'sending':esc(c.error)}</td><td>${c.fps}</td><td>${c.sent}</td></tr>`).join('');
 found.innerHTML=d.scanning?'<tr><td>Scanning…</td></tr>':'<tr><th>Address</th><th>Type</th><th>Make (guess)</th><th>Ports</th></tr>'+d.found.map(f=>`<tr><td>${esc(f.host)}</td><td>${esc(f.kind)}${f.onvif?' · ONVIF':''}</td><td>${esc((f.guess||[]).join(', ')||f.hardware)}</td><td>${esc((f.ports||[]).join(' '))}</td></tr>`).join('');
+diag.textContent=d.scanning?'':[(d.diag||{}).summary,...((d.diag||{}).problems||[]).map(p=>p.text)].filter(Boolean).join(' ');
 log.textContent=d.log.join('\\n');}
 load();setInterval(load,4000);</script></body></html>"""
 
@@ -92,6 +93,7 @@ def start(agent) -> ThreadingHTTPServer:
                     "claim_code": "" if ag.ident.paired else ag.ident.claim_code,
                     "heartbeat_ago": int(time.time() - ag.last_heartbeat) if ag.last_heartbeat else None,
                     "cameras": ag.camera_report(), "found": ag.local.found, "scanning": ag.scanning,
+                    "diag": getattr(ag, "last_diag", {}),
                     "log": logmod.tail(ag.log_path, 60)})
             self._send(404, b"not found", "text/plain")
 

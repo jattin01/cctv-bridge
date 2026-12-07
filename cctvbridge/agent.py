@@ -56,6 +56,7 @@ class Agent:
         self.last_heartbeat = 0.0
         self.pending_discovered: list[dict] | None = None
         self.scanning = False
+        self.last_diag: dict = {}
         self._seen_cmds: set[int] = set()
         self._update_tried: dict[str, float] = {}
         self._pool = cf.ThreadPoolExecutor(max_workers=4, thread_name_prefix="cmd")
@@ -273,7 +274,7 @@ class Agent:
         try:
             if kind == "scan":
                 found = self.scan()
-                result = {"devices": found, "message": f"{len(found)} device(s) found"}
+                result = {"devices": found, "message": f"{len(found)} device(s) found", "diag": self.last_diag}
             elif kind == "test_device":
                 pwd = self.keys.open_sealed(args.get("secret") or "", self.ident.bridge_id)
                 extra = (self.config.get("profiles") or []) + self.registry.profiles
@@ -318,7 +319,7 @@ class Agent:
     def scan(self) -> list[dict]:
         self.scanning = True
         try:
-            found = discovery.scan(self.settings, self.registry)
+            found, self.last_diag = discovery.scan_with_diag(self.settings, self.registry)
             self.local.found = found
             self.local.save(self.home)
             self.pending_discovered = found            # goes to the portal with the next heartbeat
