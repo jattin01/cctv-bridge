@@ -22,6 +22,20 @@ android {
         // phones (arm64) + the emulator; the bridge's Python packages and FFmpeg exist for these
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
     }
+    // One fixed signing key for every build (CI keeps it in its cache; CCTV_KEYSTORE overrides the path), so a new
+    // APK installs over the old one. Gradle's own debug key is used only when that file does not exist (local builds).
+    val sharedKey = file(System.getenv("CCTV_KEYSTORE") ?: "${System.getProperty("user.home")}/.android/debug.keystore")
+    signingConfigs {
+        create("shared") {
+            storeFile = sharedKey
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
+    }
+    buildTypes {
+        getByName("debug") { if (sharedKey.isFile) signingConfig = signingConfigs.getByName("shared") }
+    }
     buildFeatures { buildConfig = true }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
