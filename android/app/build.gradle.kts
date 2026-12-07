@@ -13,6 +13,10 @@ android {
         targetSdk = 35
         versionCode = (System.getenv("APP_VERSION_CODE") ?: "1").toInt()
         versionName = System.getenv("APP_VERSION_NAME") ?: "1.0.0"
+        // the bridge version inside this app (shown in the app and to the portal page)
+        val bridgeVersion = Regex("__version__ = \"([^\"]+)\"")
+            .find(rootProject.file("../cctvbridge/__init__.py").readText())?.groupValues?.get(1) ?: "?"
+        buildConfigField("String", "BRIDGE_VERSION", "\"$bridgeVersion\"")
         // portal address; change for another installation
         buildConfigField("String", "PORTAL_URL", "\"${System.getenv("PORTAL_URL") ?: "https://cctv-agent.welovegoogle.ai"}\"")
         // phones (arm64) + the emulator; the bridge's Python packages and FFmpeg exist for these

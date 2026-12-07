@@ -5,7 +5,7 @@ import base64
 import logging
 import time
 
-from . import onvif
+from . import channels, onvif
 from . import profiles as prof
 from .connectors import SourceError
 from .connectors.builtin import grab_one
@@ -80,6 +80,13 @@ def test(args: dict, password: str, registry, settings: dict, extra_profiles: li
         steps.append({"name": f"Video channel {channel} ({stream})", "ok": True, "detail": f"{w}x{h}"})
     except (SourceError, prof.ProfileError, onvif.OnvifError) as e:
         steps.append({"name": f"Video channel {channel} ({stream})", "ok": False, "detail": str(e)})
+    if snapshot is not None and not chans and args.get("inspect", True) and not p.get("snapshot"):
+        # ONVIF off / no channel list: ask the maker's web API, else probe the channel addresses (RTSP DESCRIBE)
+        found, how = channels.discover(p, host, rtsp_port, int(args.get("http_port") or 80), dev["username"], password,
+                                       stream, args.get("rtsp_template", ""))
+        if found:
+            chans = found
+            steps.append({"name": "Channels", "ok": True, "detail": f"{len(found)} channel(s) found ({how})"})
     ok = snapshot is not None
     return ok, {"ok": ok, "message": "Connected - picture received" if ok else "Not connected yet - see the steps",
                 "steps": steps, "snapshot": snapshot, "width": w, "height": h, "info": info,
