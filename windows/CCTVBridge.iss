@@ -1,6 +1,8 @@
 ; CCTV Bridge - Windows setup (Inno Setup 6). Open source, Apache-2.0.
 ; Build:  iscc /DAppVersion=2.0.0 windows\CCTVBridge.iss      (expects windows\dist\CCTVBridgeTray.exe + windows\cctv.ico)
 ; Silent: CCTVBridgeSetup.exe /VERYSILENT /PORTAL=https://portal.example /CODE=123456
+; One-click: the portal's personal download is named CCTVBridgeSetup-123456.exe - the 6-digit one-time code in the
+; file name is used (nothing to type; the portal page is skipped). Without it, the code is asked for as before.
 ;
 ; The setup asks for the portal address and an optional pairing code, then runs the portal's own install script
 ; (the same one as the PowerShell one-liner: private Python, signed + checksum-checked bridge, service at boot),
@@ -88,6 +90,30 @@ begin
     if (S[i] < '0') or (S[i] > '9') then begin Result := False; Exit; end;
 end;
 
+{ 6 digits after a '-' in the setup's own file name: CCTVBridgeSetup-123456.exe, also "... (1).exe" from browsers }
+function FileCode: String;
+var
+  N: String;
+  i, j: Integer;
+  Good: Boolean;
+begin
+  Result := '';
+  N := ExtractFileName(ExpandConstant('{srcexe}'));
+  for i := 1 to Length(N) - 6 do begin
+    if N[i] = '-' then begin
+      Good := True;
+      for j := i + 1 to i + 6 do
+        if (N[j] < '0') or (N[j] > '9') then Good := False;
+      if Good and (i + 7 <= Length(N)) then
+        if (N[i + 7] >= '0') and (N[i + 7] <= '9') then Good := False;
+      if Good then begin
+        Result := Copy(N, i + 1, 6);
+        Exit;
+      end;
+    end;
+  end;
+end;
+
 function Portal: String;
 begin
   if WizardSilent then Result := ParamOr('PORTAL', '{#DefaultPortal}') else Result := Trim(PortalPage.Values[0]);
@@ -96,8 +122,14 @@ end;
 
 function PairCode: String;
 begin
-  if WizardSilent then Result := ParamOr('CODE', '') else Result := Trim(PortalPage.Values[1]);
+  if WizardSilent then Result := ParamOr('CODE', FileCode) else Result := Trim(PortalPage.Values[1]);
   StringChangeEx(Result, ' ', '', True);
+end;
+
+function ShouldSkipPage(PageID: Integer): Boolean;
+begin
+  { personal download: portal address is the default one and the code is in the file name - nothing to ask }
+  Result := (PageID = PortalPage.ID) and (FileCode <> '') and (ParamOr('PORTAL', '') = '');
 end;
 
 procedure InitializeWizard;
@@ -109,7 +141,8 @@ begin
   PortalPage.Add('Portal address:', False);
   PortalPage.Add('Pairing code (optional):', False);
   PortalPage.Values[0] := ParamOr('PORTAL', '{#DefaultPortal}');
-  PortalPage.Values[1] := ParamOr('CODE', '');
+  PortalPage.Values[1] := ParamOr('CODE', FileCode);
+  if FileCode <> '' then Log('Pairing code taken from the file name');
 end;
 
 function NextButtonClick(CurPageID: Integer): Boolean;
@@ -129,7 +162,7 @@ end;
 function InitializeSetup: Boolean;
 begin
   Result := True;
-  if WizardSilent and (not SafePortal(ParamOr('PORTAL', '{#DefaultPortal}')) or not SafeCode(ParamOr('CODE', ''))) then begin
+  if WizardSilent and (not SafePortal(ParamOr('PORTAL', '{#DefaultPortal}')) or not SafeCode(ParamOr('CODE', FileCode))) then begin
     Log('Invalid /PORTAL or /CODE');
     Result := False;
   end;

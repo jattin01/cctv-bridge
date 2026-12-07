@@ -2,12 +2,16 @@
 # CCTV Bridge for Mac (.pkg, open source, Apache-2.0). Runs as root after the package is installed:
 #  1. puts its own Python in /usr/local/cctv-bridge/python (checked with SHA-256; no Xcode tools needed),
 #  2. runs the portal's normal install script (bridge service, starts at boot),
-#  3. opens the bridge page (http://localhost:47652) so the person types the 6-digit code from the portal.
+#  3. pairs by itself when the package is the portal's personal download (CCTVBridge-123456.pkg: the one-time code
+#     is in the file name); otherwise opens the bridge page (http://localhost:47652) to type the code from the portal.
 set -u
 PORTAL="__PORTAL__"
 LOG=/var/log/cctv-bridge-install.log
 exec >>"$LOG" 2>&1
 echo "== $(date) CCTV Bridge package install (portal $PORTAL)"
+PKG="${PACKAGE_PATH:-${1:-}}"
+CODE="$(basename "$PKG" 2>/dev/null | sed -nE 's/^.*-([0-9]{6})([^0-9].*)?\.pkg$/\1/p' | head -1)"
+[ -n "$CODE" ] && echo "pairing code taken from the file name"
 
 APP=/usr/local/cctv-bridge
 PYDIR="$APP/python"
@@ -34,14 +38,23 @@ fi
 export PATH="$PYDIR/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
 script=""
-for i in 1 2 3 4; do script="$(curl -fsSL "$PORTAL/api/bridge/install.sh")" && break; echo "install script download failed (try $i)"; sleep 10; done
+Q=""; [ -n "$CODE" ] && Q="?code=$CODE"
+for i in 1 2 3 4; do script="$(curl -fsSL "$PORTAL/api/bridge/install.sh$Q")" && break; echo "install script download failed (try $i)"; sleep 10; done
 [ -n "$script" ] || { echo "could not download the install script"; exit 1; }
 printf '%s\n' "$script" | bash || { echo "install script failed"; exit 1; }
 
-# open the bridge page for the person at this Mac (to type the pairing code)
-for i in $(seq 1 30); do curl -fs -H "Host: localhost" http://127.0.0.1:47652/api/status >/dev/null && break; sleep 2; done
+# not paired by the file name's code: open the bridge page for the person at this Mac (to type the pairing code)
+paired=0
+for i in $(seq 1 30); do
+  if s="$(curl -fs -H "Host: localhost" http://127.0.0.1:47652/api/status)"; then
+    case "$s" in *'"paired": true'*|*'"paired":true'*) paired=1 ;; esac
+    break
+  fi
+  sleep 2
+done
+echo "paired: $paired"
 U="$(stat -f%Su /dev/console)"
-if [ -n "$U" ] && [ "$U" != "root" ] && [ "${CCTV_NO_OPEN:-0}" != "1" ] && [ ! -f /tmp/cctv-no-open ]; then
+if [ "$paired" = 0 ] && [ -n "$U" ] && [ "$U" != "root" ] && [ "${CCTV_NO_OPEN:-0}" != "1" ] && [ ! -f /tmp/cctv-no-open ]; then
   launchctl asuser "$(id -u "$U")" sudo -u "$U" open "http://localhost:47652/" || true
 fi
 echo "== done"

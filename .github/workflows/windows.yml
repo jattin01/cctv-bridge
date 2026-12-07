@@ -45,11 +45,15 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit 1 }
           Get-ChildItem dist | Format-Table Name, Length
 
-      - name: test install (no pairing code)
+      - name: test install (one-click download name with a pairing code)
         id: install
         shell: pwsh
         run: |
-          $exe = Get-ChildItem windows\dist\CCTVBridgeSetup-*.exe | Select-Object -First 1
+          # the portal's personal download is named CCTVBridgeSetup-<6-digit code>.exe: the setup must use that code
+          # (a made-up code here: pairing fails and the bridge falls back to showing its own code, as designed)
+          $built = Get-ChildItem windows\dist\CCTVBridgeSetup-*.exe | Select-Object -First 1
+          Copy-Item $built.FullName "$env:RUNNER_TEMP\CCTVBridgeSetup-424242 (1).exe"
+          $exe = Get-Item "$env:RUNNER_TEMP\CCTVBridgeSetup-424242 (1).exe"
           # wait for setup itself only (Start-Process -Wait would also wait for the browser the installer opens)
           $p = Start-Process $exe.FullName -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/LOG=$env:RUNNER_TEMP\setup.log" -PassThru
           if (-not $p.WaitForExit(900000)) { Write-Host "::error::setup did not finish in 15 minutes"; exit 1 }
@@ -61,6 +65,9 @@ jobs:
           Get-Content "$env:ProgramData\CCTVBridge-setup.log" -Tail 25 -ErrorAction SilentlyContinue
           if (-not $ok) { Get-Content "$env:RUNNER_TEMP\setup.log" -Tail 40; Write-Host "::error::bridge did not answer on 127.0.0.1:47652 within 2 minutes (setup exit $($p.ExitCode))"; exit 1 }
           Write-Host "bridge $($s.version) running; paired=$($s.paired); message: $($s.message)"
+          $log = Get-Content "$env:RUNNER_TEMP\setup.log" -Raw
+          if ($log -notmatch "install\.ps1\?code=424242") { Write-Host "::error::the code in the file name was not used"; exit 1 }
+          Write-Host "pairing code from the file name: used"
           if (-not (Test-Path "$env:ProgramFiles\CCTVBridge Tray\CCTVBridgeTray.exe")) { Write-Host "::error::tray program not installed"; exit 1 }
           python windows\tray.py --check
           $state = (Get-ScheduledTask -TaskName "CCTV Bridge").State

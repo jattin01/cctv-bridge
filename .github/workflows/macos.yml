@@ -34,8 +34,13 @@ jobs:
       - name: test install
         run: |
           touch /tmp/cctv-no-open
-          sudo installer -pkg CCTVBridge.pkg -target / || { sudo tail -60 /var/log/cctv-bridge-install.log; exit 1; }
+          # the portal's personal download is named CCTVBridge-<6-digit code>.pkg: the package must use that code
+          # (a made-up code here: pairing fails and the bridge falls back to showing its own code, as designed)
+          cp CCTVBridge.pkg "$RUNNER_TEMP/CCTVBridge-424242.pkg"
+          sudo installer -pkg "$RUNNER_TEMP/CCTVBridge-424242.pkg" -target / || { sudo tail -60 /var/log/cctv-bridge-install.log; exit 1; }
           sudo tail -25 /var/log/cctv-bridge-install.log
+          sudo grep -q "pairing code taken from the file name" /var/log/cctv-bridge-install.log || { echo "::error::the code in the package name was not used"; exit 1; }
+          sudo grep -q "Pairing with code 424242" /var/log/cctv-bridge-install.log || { echo "::error::install script did not get the code"; exit 1; }
           test -x /usr/local/cctv-bridge/python/bin/python3
           ok=0
           for i in $(seq 1 24); do
