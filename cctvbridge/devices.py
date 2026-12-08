@@ -35,6 +35,31 @@ def source_for(dev: dict, channel: int, stream: str, password: str, extra_profil
                            user=dev.get("username", ""), password=password, custom_template=dev.get("rtsp_template", ""))
 
 
+AUTH_WORDS = ("401", "unauthori", "wrong username", "password", "403 forbidden")
+
+
+def is_auth_error(text: str) -> bool:
+    t = (text or "").lower()
+    return any(w in t for w in AUTH_WORDS)
+
+
+def grab_with_retry(registry, url: str, opts: dict, tries: int = 2, wait: float = 2.0, grab=None):
+    """One picture; a failure that is not a login problem (timeout, network blip, the recorder busy) is tried
+    again. Login errors are never retried: recorders lock the account after a few wrong logins."""
+    grab = grab or grab_one
+    last: Exception | None = None
+    for i in range(max(1, tries)):
+        try:
+            return grab(registry, url, opts)
+        except SourceError as e:
+            last = e
+            if is_auth_error(str(e)) or i == tries - 1:
+                raise
+            log.info("No picture yet (%s) - trying once more", str(e)[:80])
+            time.sleep(wait)
+    raise last or SourceError("no picture")
+
+
 def test(args: dict, password: str, registry, settings: dict, extra_profiles: list[dict]) -> tuple[bool, dict]:
     """Connection test for the portal's wizard: ports, ONVIF (model + channels), one picture of a channel."""
     import cv2
@@ -69,8 +94,8 @@ def test(args: dict, password: str, registry, settings: dict, extra_profiles: li
     try:
         url = source_for(dev, channel, stream, password, extra_profiles)
         to = settings.get("timeouts") or {}
-        frame = grab_one(registry, url, {"transport": settings.get("transport", "tcp"),
-                                         "connect_sec": to.get("connect_sec", 8), "read_sec": to.get("read_sec", 8)})
+        frame = grab_with_retry(registry, url, {"transport": settings.get("transport", "tcp"),
+                                                "connect_sec": to.get("connect_sec", 8), "read_sec": to.get("read_sec", 8)})
         h, w = frame.shape[:2]
         if h > PREVIEW_HEIGHT:
             frame = cv2.resize(frame, (int(w * PREVIEW_HEIGHT / h) // 2 * 2, PREVIEW_HEIGHT), interpolation=cv2.INTER_AREA)
@@ -87,8 +112,11 @@ def test(args: dict, password: str, registry, settings: dict, extra_profiles: li
         if found:
             chans = found
             steps.append({"name": "Channels", "ok": True, "detail": f"{len(found)} channel(s) found ({how})"})
+    names: dict[str, str] = {}
+    if snapshot is not None and args.get("inspect", True) and p["id"] in ("hikvision", "dahua"):
+        names = channels.names(p, host, int(args.get("http_port") or 80), dev["username"], password)
     ok = snapshot is not None
-    return ok, {"ok": ok, "message": "Connected - picture received" if ok else "Not connected yet - see the steps",
+    return ok, {"channel_names": names, "ok": ok, "message": "Connected - picture received" if ok else "Not connected yet - see the steps",
                 "steps": steps, "snapshot": snapshot, "width": w, "height": h, "info": info,
                 "channels_found": chans, "onvif_uris": dev["options"].get("onvif_uris", {}),
                 "url": prof.mask(url), "seconds": round(time.time() - t0, 1)}

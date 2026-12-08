@@ -23,6 +23,9 @@ def start(home: str, server: str, os_name: str, host: str, ffmpeg: str = "", lan
         os.environ["CCTV_BRIDGE_LAN_IPS"] = lan_ips
         if ffmpeg:
             os.environ["CCTV_FFMPEG"] = ffmpeg
+        os.environ["CCTV_LAN_BIND"] = "1"
+        from . import netbind
+        netbind.setup_from_env()
         if _thread is not None and _thread.is_alive():
             if code:
                 pair(code, server)
@@ -48,6 +51,13 @@ def set_lan_ips(lan_ips: str) -> None:
     os.environ["CCTV_BRIDGE_LAN_IPS"] = lan_ips
 
 
+def set_wifi(doc: str) -> str:
+    """The phone's Wi-Fi as the app sees it (see netbind.set_state); answers what the bridge will use."""
+    from . import netbind
+    st = netbind.set_state(doc)
+    return json.dumps({**st, "binding": netbind.active()})
+
+
 def pair(code: str, server: str = "") -> str:
     """Pair with a 6-digit code from the portal. A phone paired before is moved to the new code's bridge."""
     ag = _agent
@@ -63,9 +73,10 @@ def status() -> str:
     ag = _agent
     if ag is None:
         return json.dumps({"running": False})
+    ok = sum(1 for w in list(ag.workers.values()) if w.ok)
     return json.dumps({"running": _thread is not None and _thread.is_alive(), "paired": ag.ident.paired,
                        "bridge_id": ag.ident.bridge_id, "site": ag.ident.site, "message": ag.message,
-                       "cameras": len(ag.workers)})
+                       "cameras": len(ag.workers), "cameras_ok": ok})
 
 
 def stop() -> None:

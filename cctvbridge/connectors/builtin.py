@@ -71,12 +71,21 @@ def _pipe_frames(source: str, opts: dict, stop, rtsp: bool, open_error: str):
     vf = f"fps={fps:g}"
     if opts.get("height"):
         vf += "," + scale_filter(int(opts["height"]), str(opts.get("aspect") or "auto"))
+    from .. import netbind
+    # Android with mobile data as the default network: FFmpeg reaches the camera through the bridge's Wi-Fi relay
+    source, relay = netbind.relay_for(source)
+    transport = "tcp" if relay else str(opts.get("transport", "tcp"))
     cmd = [_ffmpeg_program(), "-hide_banner", "-loglevel", "error", "-nostdin"]
     if rtsp:                    # live camera, low delay: no read-ahead buffer, so the picture stays close to "now"
-        cmd += ["-fflags", "nobuffer", "-flags", "low_delay", "-rtsp_transport", str(opts.get("transport", "tcp"))]
+        cmd += ["-fflags", "nobuffer", "-flags", "low_delay", "-rtsp_transport", transport]
     cmd += ["-timeout", str(int(opts.get("read_sec", 8)) * 1_000_000), "-i", source,
             "-an", "-vf", vf, "-q:v", str(qscale(opts.get("quality", 80))), "-f", "image2pipe", "-c:v", "mjpeg", "pipe:1"]
-    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, bufsize=0)
+    try:
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, bufsize=0)
+    except OSError:
+        if relay:
+            relay.close()
+        raise
     state = {"last": time.time(), "got": False}
     first_wait = int(opts.get("connect_sec", 8)) + int(opts.get("read_sec", 8))
 
@@ -122,6 +131,8 @@ def _pipe_frames(source: str, opts: dict, stop, rtsp: bool, open_error: str):
         if p.poll() is None:
             p.kill()
         p.wait()
+        if relay:
+            relay.close()
 
 
 class Rtsp:

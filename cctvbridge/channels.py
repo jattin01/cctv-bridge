@@ -38,9 +38,9 @@ def _http_get(url: str, user: str, password: str, timeout: float = HTTP_TIMEOUT)
         return None
 
 
-def hikvision(host: str, port: int, user: str, password: str) -> list[int]:
-    """Analog / local channels (DVR) + IP channels (NVR) from ISAPI."""
-    found: set[int] = set()
+def _hik_channels(host: str, port: int, user: str, password: str) -> dict[int, str]:
+    """{channel: name} - analog / local channels (DVR) + IP channels (NVR) from ISAPI."""
+    found: dict[int, str] = {}
     for path, tag in (("/ISAPI/System/Video/inputs/channels", "VideoInputChannel"),
                       ("/ISAPI/ContentMgmt/InputProxy/channels", "InputProxyChannel")):
         r = _http_get(f"http://{host}:{port}{path}", user, password)
@@ -49,8 +49,46 @@ def hikvision(host: str, port: int, user: str, password: str) -> list[int]:
         for block in re.findall(rf"<{tag}\b[^>]*>(.*?)</{tag}>", r.text, re.S):
             m = re.search(r"<id>\s*(\d+)\s*</id>", block)
             if m and 0 < int(m.group(1)) <= 256:
-                found.add(int(m.group(1)))
-    return sorted(found)
+                n = re.search(r"<name>(.*?)</name>", block, re.S)
+                found.setdefault(int(m.group(1)), clean_name(n.group(1)) if n else "")
+    return found
+
+
+def hikvision(host: str, port: int, user: str, password: str) -> list[int]:
+    return sorted(_hik_channels(host, port, user, password))
+
+
+def clean_name(s: str) -> str:
+    """A channel name as the user typed it on the recorder: no markup / control characters, 40 characters."""
+    import html
+    s = html.unescape(re.sub(r"<[^>]*>", "", s or ""))
+    return "".join(ch for ch in " ".join(s.split()) if ch.isprintable())[:40]
+
+
+def dahua_names(host: str, port: int, user: str, password: str) -> dict[int, str]:
+    r = _http_get(f"http://{host}:{port}/cgi-bin/configManager.cgi?action=getConfig&name=ChannelTitle", user, password)
+    out: dict[int, str] = {}
+    if r is not None and r.status_code == 200:
+        for idx, name in re.findall(r"ChannelTitle\[(\d+)\]\.Name=(.*)", r.text):
+            if int(idx) < 256:
+                out[int(idx) + 1] = clean_name(name)
+    return out
+
+
+DEFAULT_NAME = re.compile(r"^(camera|cam|channel|ch|ipcamera|ipcam|ip camera|d|a)\s*0*\d+$", re.I)
+
+
+def names(profile: dict, host: str, http_port: int, user: str, password: str) -> dict[str, str]:
+    """{"1": "Gate", ...}: the names set on the recorder (Hikvision ISAPI / Dahua CGI). Factory names
+    ("Camera 01", "IPCamera 02", "CH3") are left out - the portal then says "Camera N"."""
+    pid = profile.get("id")
+    try:
+        got = (_hik_channels(host, http_port, user, password) if pid == "hikvision"
+               else dahua_names(host, http_port, user, password) if pid == "dahua" else {})
+    except Exception as e:  # noqa: BLE001
+        log.debug("channel names: %s", type(e).__name__)
+        return {}
+    return {str(ch): n for ch, n in sorted(got.items()) if n and not DEFAULT_NAME.match(n)}
 
 
 def dahua(host: str, port: int, user: str, password: str) -> list[int]:

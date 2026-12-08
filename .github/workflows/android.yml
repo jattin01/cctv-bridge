@@ -80,11 +80,6 @@ jobs:
             echo "::error title=gradle::$(echo "$t" | sed ':a;N;$!ba;s/%/%25/g;s/\n/%0A/g')"; exit 1; }
       - name: rename
         run: cp android/app/build/outputs/apk/debug/app-debug.apk "CCTV-1.0.${{ github.run_number }}-test.apk"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: CCTV-android-1.0.${{ github.run_number }}-test
-          path: CCTV-*-test.apk
-          retention-days: 30
       - name: APK contents (bridge inside)
         run: |
           unzip -l CCTV-*-test.apk | grep -E "libffmpeg.so|chaquopy|assets/chaquopy/app.imy" | head -20
@@ -94,11 +89,118 @@ jobs:
           apk=$("$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -1)/apksigner" verify --print-certs CCTV-*-test.apk | grep -m1 'SHA-256 digest' | sed 's/.*: //')
           echo "::notice title=signing key::cached keystore $key / APK signer $apk"
           [ -n "$key" ] && [ "$key" = "$apk" ] || { echo "::error title=signing key::the APK is not signed with the cached key"; exit 1; }
-      - name: publish (stable download link)
-        if: github.ref == 'refs/heads/main'
+      # The users' phones have the previous release: the new APK must be signed with the very same certificate, or
+      # Android refuses the update (uninstall + pairing again). Compared on the public certificates only.
+      - name: same signing certificate as the previous release
+        run: |
+          signer="$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -1)/apksigner"
+          mkdir -p prev
+          if curl -fsSL -o prev/CCTV-previous.apk https://github.com/jattin01/cctv-bridge/releases/download/latest/CCTV-Android.apk; then
+            old=$("$signer" verify --print-certs prev/CCTV-previous.apk | grep -m1 'SHA-256 digest' | sed 's/.*: //')
+            new=$("$signer" verify --print-certs CCTV-*-test.apk | grep -m1 'SHA-256 digest' | sed 's/.*: //')
+            echo "::notice title=certificate::previous release $old / this build $new"
+            [ -n "$old" ] && [ "$old" = "$new" ] || { echo "::error title=certificate::the new APK is signed with another certificate than the previous release - not published"; exit 1; }
+          else
+            echo "no previous release APK"; rm -f prev/CCTV-previous.apk
+          fi
+      - name: update manifest (CCTV-Android.json, read by the app's "Update available")
+        run: |
+          apk=$(ls CCTV-*-test.apk)
+          signer="$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -1)/apksigner"
+          cert=$("$signer" verify --print-certs "$apk" | grep -m1 'SHA-256 digest' | sed 's/.*: //')
+          bridge=$(sed -n 's/^__version__ = "\(.*\)"/\1/p' cctvbridge/__init__.py)
+          python3 - "$apk" "$cert" "$bridge" <<'PY'
+          import hashlib, json, os, sys
+          apk, cert, bridge = sys.argv[1:4]
+          n = int(os.environ["RUN"])
+          name = f"CCTV-Android-1.0.{n}.apk"
+          doc = {"version_code": n, "version_name": f"1.0.{n}", "bridge_version": bridge,
+                 "url": f"https://github.com/jattin01/cctv-bridge/releases/download/latest/{name}",
+                 "file": name, "sha256": hashlib.sha256(open(apk, "rb").read()).hexdigest(),
+                 "size": os.path.getsize(apk), "cert_sha256": cert}
+          json.dump(doc, open("CCTV-Android.json", "w"), indent=1)
+          print(json.dumps(doc, indent=1))
+          PY
+        env: { RUN: "${{ github.run_number }}" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CCTV-android-1.0.${{ github.run_number }}-test
+          path: |
+            CCTV-*-test.apk
+            CCTV-Android.json
+            prev/
+          retention-days: 30
+
+  # Real app on an Android 14 emulator: update over the previous release, permission screen, bridge service pairing
+  # with a mock portal, 3 RTSP test cameras (MediaMTX), update + reboot keep the pairing, Wi-Fi off / on.
+  emulator:
+    needs: apk
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: "CCTV-android-1.0.${{ github.run_number }}-test", path: apk }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.10" }
+      - name: KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: test cameras + mock portal
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg >/dev/null
+          python -m pip install -q cryptography==42.0.8
+          bash android/test/start_test_env.sh
+      - name: emulator test
+        uses: reactivecircus/android-emulator-runner@v2
+        env:
+          NEW_APK: ${{ github.workspace }}/apk/CCTV-1.0.${{ github.run_number }}-test.apk
+          PREV_APK: ${{ github.workspace }}/apk/prev/CCTV-previous.apk
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          ram-size: 4096M
+          disk-size: 6000M
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -no-snapshot
+          disable-animations: true
+          script: bash android/test/emulator_test.sh
+      - name: emulator test output
+        if: always()
+        run: |
+          tail -40 /tmp/mock.log /tmp/mtx.log 2>/dev/null || true
+          tail -60 /tmp/emu-out/logcat.txt 2>/dev/null || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: emulator-test-1.0.${{ github.run_number }}
+          path: |
+            /tmp/emu-out/
+            /tmp/mock-state.json
+          retention-days: 14
+
+  publish:
+    needs: [apk, emulator]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: "CCTV-android-1.0.${{ github.run_number }}-test", path: apk }
+      - name: publish (stable download link + versioned file + update manifest)
         env: { GH_TOKEN: "${{ github.token }}" }
         run: |
-          cp CCTV-*-test.apk CCTV-Android.apk
+          n=${{ github.run_number }}
+          cp apk/CCTV-1.0.$n-test.apk CCTV-Android.apk
+          cp apk/CCTV-1.0.$n-test.apk CCTV-Android-1.0.$n.apk
           gh release view latest >/dev/null 2>&1 || gh release create latest --target main --title "CCTV downloads" \
             --notes "Bridge setup for Windows (CCTVBridgeSetup.exe) and Mac (CCTVBridge.pkg), and the Android app (CCTV-Android.apk). Built by GitHub Actions from this repository." || true
+          # the versioned file first, then the manifest that points at it, then the stable link
+          gh release upload latest CCTV-Android-1.0.$n.apk --clobber
+          gh release upload latest apk/CCTV-Android.json --clobber
           gh release upload latest CCTV-Android.apk --clobber
+          for a in $(gh release view latest --json assets -q '.assets[].name' | grep -E '^CCTV-Android-1\.0\.[0-9]+\.apk$' | grep -v "^CCTV-Android-1.0.$n.apk$"); do
+            gh release delete-asset latest "$a" -y || true
+          done

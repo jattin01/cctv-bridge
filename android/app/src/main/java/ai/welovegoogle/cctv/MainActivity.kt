@@ -16,6 +16,7 @@ import android.os.Environment
 import android.os.PowerManager
 import android.provider.Settings
 import android.text.InputType
+import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -29,6 +30,7 @@ import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
@@ -66,7 +68,14 @@ class MainActivity : ComponentActivity() {
 
     private val codeRe = Regex("^[0-9A-Za-z-]{6,12}$")
 
-    private val askNotify = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
+    private val askNotify = registerForActivityResult(ActivityResultContracts.RequestPermission()) { permScreen?.refresh() }
+    private val askLocation = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { permScreen?.refresh() }
+    private var permScreen: PermissionScreen? = null
+    private var updateCard: LinearLayout? = null
+    private var updateText: TextView? = null
+    private var updateBtn: Button? = null
+    private var updateClosed = false
+    @Volatile private var updateWaitsForAllow = false
 
     /** For the portal's "Connect cameras" / "Install a bridge -> This Android phone": switch the bridge on with the
      *  6-digit code, say what app this is, and a native "Pair with code" box. */
@@ -111,6 +120,44 @@ class MainActivity : ComponentActivity() {
         @JavascriptInterface
         fun bridgeStatus(): String = if (fromPortal()) BridgeService.status(this@MainActivity) else "{}"
 
+        /** The phone's Wi-Fi: {state: ok|left|off, ssid, camera_ssid}. */
+        @JavascriptInterface
+        fun wifiStatus(): String {
+            if (!fromPortal()) return "{}"
+            val j = LanNet.json(this@MainActivity)
+            return JSONObject().put("state", j.optString("state")).put("ssid", j.optString("ssid").ifBlank { null })
+                .put("camera_ssid", j.optString("camera_ssid").ifBlank { null }).toString()
+        }
+
+        /** Android's Wi-Fi panel (to reconnect to the camera Wi-Fi). */
+        @JavascriptInterface
+        fun openWifi(): String {
+            if (!fromPortal()) return "refused"
+            runOnUiThread { try { startActivity(BridgeService.openWifiIntent()) } catch (_: ActivityNotFoundException) {} }
+            return "ok"
+        }
+
+        @JavascriptInterface
+        fun permissions(): String = if (fromPortal()) Perms.json(this@MainActivity).toString() else "{}"
+
+        /** In-app update: {available, version, code, state, progress, error}. */
+        @JavascriptInterface
+        fun updateInfo(): String = if (fromPortal()) Updater.info().toString() else "{}"
+
+        @JavascriptInterface
+        fun checkUpdate(): String {
+            if (!fromPortal()) return "refused"
+            Updater.check(this@MainActivity, force = true)
+            return "ok"
+        }
+
+        @JavascriptInterface
+        fun startUpdate(): String {
+            if (!fromPortal()) return "refused"
+            runOnUiThread { beginUpdate() }
+            return "ok"
+        }
+
         @JavascriptInterface
         fun bridgeStop(): String {
             if (!fromPortal()) return "refused"
@@ -129,6 +176,104 @@ class MainActivity : ComponentActivity() {
         if (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
             != PackageManager.PERMISSION_GRANTED) askNotify.launch(Manifest.permission.POST_NOTIFICATIONS)
         askBatteryExemption()
+    }
+
+    private fun isTv() = packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
+
+    /** First launch on a phone: the one permission screen (see PermissionScreen). */
+    private fun showPermissionScreen() {
+        val ps = PermissionScreen(this,
+            askNotifications = { if (Build.VERSION.SDK_INT >= 33) askNotify.launch(Manifest.permission.POST_NOTIFICATIONS) },
+            askWifiName = { askLocation.launch(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)) },
+            onContinue = { permScreen?.view?.let { root.removeView(it) }; permScreen = null; showUpdateCard() })
+        permScreen = ps
+        root.addView(ps.view, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+    }
+
+    /* ------------------------------------------------------------ in-app update */
+
+    /** "Update" pressed (card or portal): Android first needs "Allow from this source" for this app - guided once. */
+    private fun beginUpdate() {
+        if (!Updater.available()) { Updater.check(this, force = true); return }
+        if (!packageManager.canRequestPackageInstalls()) {
+            AlertDialog.Builder(this)
+                .setTitle("One step first")
+                .setMessage("Android asks you to allow updates from the CCTV app.\n\nOn the next screen switch on “Allow from this source”, then press Back. The update then starts by itself.")
+                .setPositiveButton("Continue") { _, _ ->
+                    updateWaitsForAllow = true
+                    try {
+                        startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")))
+                    } catch (_: ActivityNotFoundException) {
+                        startActivity(Intent(Settings.ACTION_SECURITY_SETTINGS))
+                    }
+                }
+                .setNegativeButton("Not now", null)
+                .show()
+            return
+        }
+        Updater.downloadAndInstall(this)
+        refreshUpdateCard()
+    }
+
+    private fun showUpdateCard() {
+        if (updateCard != null || permScreen != null) { refreshUpdateCard(); return }
+        val d = resources.displayMetrics.density
+        fun px(v: Int) = (v * d).toInt()
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            setPadding(px(14), px(10), px(8), px(10))
+            background = android.graphics.drawable.GradientDrawable().apply {
+                cornerRadius = px(12).toFloat(); setColor(Color.parseColor("#1d2630")); setStroke(px(1), Color.parseColor("#f5b83d"))
+            }
+            elevation = px(6).toFloat()
+            visibility = View.GONE
+        }
+        val t = TextView(this).apply { setTextColor(Color.WHITE); textSize = 15f }
+        val b = Button(this).apply {
+            text = "Update"; isAllCaps = false; setTextColor(Color.parseColor("#1a1300")); textSize = 15f
+            background = android.graphics.drawable.GradientDrawable().apply { cornerRadius = px(8).toFloat(); setColor(Color.parseColor("#f5b83d")) }
+            setOnClickListener { beginUpdate() }
+        }
+        val x = TextView(this).apply {
+            text = "✕"; textSize = 18f; setTextColor(Color.parseColor("#9aa6b2")); setPadding(px(12), px(6), px(6), px(6))
+            setOnClickListener { updateClosed = true; refreshUpdateCard() }
+        }
+        card.addView(t, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        card.addView(b, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, px(42)))
+        card.addView(x)
+        root.addView(card, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            Gravity.BOTTOM).apply { setMargins(px(12), px(12), px(12), px(16)) })
+        updateCard = card; updateText = t; updateBtn = b
+        Updater.listener = { runOnUiThread { refreshUpdateCard() } }
+        refreshUpdateCard()
+    }
+
+    private fun refreshUpdateCard() {
+        val card = updateCard ?: return
+        val i = Updater.info()
+        val st = i.optString("state")
+        val show = Updater.available() && !isTv() && permScreen == null && (!updateClosed || st in setOf("downloading", "installing", "error"))
+        card.visibility = if (show) View.VISIBLE else View.GONE
+        if (!show) return
+        updateText?.text = when (st) {
+            "downloading" -> "Downloading the update… ${i.optInt("progress")}%"
+            "installing" -> "Installing… tap Update / Install when Android asks"
+            "error" -> "Update did not work: ${i.optString("error").take(80)}"
+            else -> "Update available — CCTV ${i.optString("version")}"
+        }
+        updateBtn?.visibility = if (st == "downloading" || st == "installing") View.GONE else View.VISIBLE
+        updateBtn?.text = if (st == "error") "Try again" else "Update"
+    }
+
+    override fun onResume() {
+        super.onResume()
+        permScreen?.refresh()
+        if (updateWaitsForAllow && packageManager.canRequestPackageInstalls()) {
+            updateWaitsForAllow = false
+            Updater.downloadAndInstall(this)
+        }
+        Updater.check(this)
+        refreshUpdateCard()
     }
 
     /** "Pair with code": type the 6-digit code from the portal; the bridge on this phone starts with it. */
@@ -310,6 +455,8 @@ class MainActivity : ComponentActivity() {
 
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)   // live view / TV mode / Share camera
         if (savedInstanceState != null) web.restoreState(savedInstanceState) else web.loadUrl(startUrl())
+        if (!isTv() && !Perms.done(this)) showPermissionScreen()             // the portal loads behind it meanwhile
+        showUpdateCard()
     }
 
     /** TV boxes start in TV mode (#/tv); phones open the dashboard. */
@@ -354,6 +501,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        Updater.listener = null
         web.destroy()
         super.onDestroy()
     }

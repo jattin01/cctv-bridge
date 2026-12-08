@@ -265,6 +265,12 @@ class Agent:
         n = len(self.workers)
         ok = sum(1 for w in self.workers.values() if w.ok)
         self.message = f"Connected to “{self.ident.site}” · {ok}/{n} camera(s) sending"
+        from .netbind import wifi_report
+        w = wifi_report()
+        if w.get("wifi_state") in ("left", "off"):
+            where = f"“{w['wifi_ssid']}”" if w.get("wifi_ssid") else "the camera Wi-Fi"
+            self.message = (f"Wi-Fi is off - turn it on and connect to {where}" if w["wifi_state"] == "off"
+                            else f"Phone left the camera Wi-Fi - reconnect to {where}")
 
     def run_command(self, c: dict) -> None:
         cid = int(c.get("id") or 0)

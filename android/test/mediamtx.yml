@@ -1,0 +1,24 @@
+# Two test cameras for the emulator test: /open (no login) and /locked (admin / secret).
+logLevel: warn
+rtspAddress: :8554
+rtmp: no
+hls: no
+webrtc: no
+srt: no
+authInternalUsers:
+- user: any
+  pass:
+  ips: []
+  permissions:
+  - action: publish
+  - action: read
+    path: open
+- user: admin
+  pass: secret
+  ips: []
+  permissions:
+  - action: read
+    path: locked
+paths:
+  open: {}
+  locked: {}

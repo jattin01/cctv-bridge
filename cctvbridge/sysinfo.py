@@ -25,6 +25,11 @@ def metrics(data_dir) -> dict:
     except Exception:  # noqa: BLE001 - health numbers never fail the heartbeat
         pass
     try:
+        from .netbind import wifi_report
+        out.update(wifi_report())                 # Android: wifi_state ok|left|off + the camera Wi-Fi's name
+    except Exception:  # noqa: BLE001
+        pass
+    try:
         out["disk_free_mb"] = int(shutil.disk_usage(str(data_dir)).free / 1e6)
     except OSError:
         pass
