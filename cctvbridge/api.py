@@ -107,6 +107,10 @@ class Portal:
         except requests.RequestException as e:
             raise ApiError(0, f"download failed ({type(e).__name__})") from e
 
-    def push(self, camera_id: str, jpeg: bytes):
+    def push(self, camera_id: str, jpeg: bytes, view: bool = False):
+        """One picture. view=True: a sharp picture for the portal's big live view only (not recorded)."""
+        headers = {"Content-Type": "image/jpeg"}
+        if view:
+            headers["X-CCTV-View"] = "1"
         return self.s.post(f"{self.url}/api/bridge/push/{quote(camera_id, safe='')}", data=jpeg, timeout=10,
-                           headers={"Content-Type": "image/jpeg"})
+                           headers=headers)

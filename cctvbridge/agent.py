@@ -25,7 +25,7 @@ from .state import Identity, Keys, LocalState, home, read_json, write_json
 
 log = logging.getLogger("cctv-bridge")
 DEFAULT_SERVER = os.environ.get("CCTV_SERVER", "https://cctv-agent.welovegoogle.ai")
-BUILTIN_SETTINGS = {"fps": 3.0, "height": 720, "quality": 75, "heartbeat_sec": 10, "max_cameras": 32, "transport": "tcp",
+BUILTIN_SETTINGS = {"fps": 3.0, "height": 720, "quality": 75, "aspect": "auto", "heartbeat_sec": 10, "max_cameras": 32, "transport": "tcp",
                     "discovery": {"enabled": True, "every_min": 10, "subnets": [], "onvif": True, "webcams": False},
                     "retry": {"initial_sec": 3, "max_sec": 60}, "timeouts": {"connect_sec": 8, "read_sec": 8},
                     "log_level": "INFO"}
@@ -163,13 +163,20 @@ class Agent:
                 if not ch.get("enabled"):
                     continue
                 key = f"dev:{dev['id']}:{ch['channel']}"
+                stream = ch.get("stream") or "sub"
                 try:
-                    src = devices.source_for(dev, int(ch["channel"]), ch.get("stream") or "sub", pwd, extra)
+                    src = devices.source_for(dev, int(ch["channel"]), stream, pwd, extra)
                 except Exception as e:  # noqa: BLE001
                     self.failed[key] = {"name": ch.get("name") or dev["name"], "kind": dev["kind"], "error": str(e)[:200]}
                     continue
+                view = None                       # the big live view uses the main stream (sharp) when it is watched
+                if stream != "main":
+                    try:
+                        view = devices.source_for(dev, int(ch["channel"]), "main", pwd, extra)
+                    except Exception:  # noqa: BLE001 - no main stream address: the view uses the normal one
+                        view = None
                 out[key] = {"name": ch.get("name") or f"{dev['name']} CH{ch['channel']}", "kind": dev["kind"],
-                            "source": src, "camera_id": ch.get("camera_id")}
+                            "source": src, "camera_id": ch.get("camera_id"), "view_source": view}
         for c in self.local.cameras:
             if c.enabled and c.source:
                 try:
@@ -194,7 +201,8 @@ class Agent:
             for key, c in want.items():
                 w = self.workers.get(key)
                 if w is None:
-                    w = CameraWorker(key, c["name"], c["kind"], c["source"], self.registry, self.portal, self.settings)
+                    w = CameraWorker(key, c["name"], c["kind"], c["source"], self.registry, self.portal, self.settings,
+                                     c.get("view_source"))
                     w.camera_id = c["camera_id"] or self.ids.get(key)
                     w.start()
                     self.workers[key] = w
@@ -202,6 +210,7 @@ class Agent:
                 else:
                     w.apply(self.settings)
                     w.name = c["name"]
+                    w.view_source = c.get("view_source")
                     if c["camera_id"]:
                         w.camera_id = c["camera_id"]
 

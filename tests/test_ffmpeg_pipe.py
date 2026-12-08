@@ -77,3 +77,27 @@ def test_rtsp_frames_and_rate():
     took = time.time() - t0
     assert len(frames) == 6 and frames[0].shape[0] == 360
     assert took > 1.5, f"fps filter not applied ({took:.1f} s for 6 frames at 2/s)"
+
+
+def test_pipe_gives_jpeg_as_made_in_the_right_shape(tmp_path):
+    """Camera worker mode: FFmpeg scales ("1080p lite" 960x1080 -> 16:9) and its JPEG is passed on as made."""
+    import cv2
+    import numpy as np
+    clip = tmp_path / "lite.mp4"
+    subprocess.run([FFMPEG, "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=960x1080:rate=10",
+                    "-t", "6", "-pix_fmt", "yuv420p", str(clip)], check=True)
+    srv = subprocess.Popen(["python", "-m", "http.server", "18932", "--bind", "127.0.0.1"], cwd=tmp_path,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        time.sleep(1.5)
+        stop = threading.Event()
+        opts = {"fps": 4, "jpeg": True, "height": 720, "aspect": "auto", "quality": 75}
+        pics = take(B.HttpStream().frames("http://127.0.0.1:18932/lite.mp4", opts, stop), 3, stop)
+        assert len(pics) == 3 and all(isinstance(p, bytes) and p[:2] == b"\xff\xd8" for p in pics)
+        img = cv2.imdecode(np.frombuffer(pics[0], np.uint8), cv2.IMREAD_COLOR)
+        assert img.shape[:2] == (720, 1280)
+        stop2 = threading.Event()
+        pics = take(B.HttpStream().frames("http://127.0.0.1:18932/lite.mp4", {**opts, "aspect": "keep", "height": 480}, stop2), 1, stop2)
+        assert cv2.imdecode(np.frombuffer(pics[0], np.uint8), cv2.IMREAD_COLOR).shape[:2] == (480, 426)
+    finally:
+        srv.kill()

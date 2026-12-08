@@ -41,18 +41,41 @@ def _use_pipe() -> bool:
     return not _cv_has_ffmpeg() and bool(_ffmpeg_program())
 
 
+# picture shape -> width expression for FFmpeg's scale filter (h = output height). "auto": as the stream says
+# (sample aspect ratio), and 960x1080 / 640x720 ("1080p lite" / "720p lite" of DVRs, ~0.89) shown as the 16:9 it is
+ASPECT_EXPR = {"auto": "if(between(dar\\,0.85\\,0.92)\\,16/9\\,dar)", "16:9": "16/9", "4:3": "4/3"}
+
+
+def scale_filter(height: int, aspect: str = "auto") -> str:
+    """FFmpeg filter: at most `height` pixels high (never enlarged), square pixels in the wanted shape."""
+    h = f"min({int(height)}\\,ih)"
+    e = ASPECT_EXPR.get(aspect or "auto")
+    return f"scale=w=trunc({h}*{e}/2)*2:h={h}" if e else f"scale=w=-2:h={h}"
+
+
+def qscale(quality: int) -> int:
+    """JPEG quality 40-95 -> FFmpeg -q:v (2 = best): 75 -> 5, 80 -> 4, 85 -> 3, 90+ -> 2."""
+    return max(2, min(15, round((100 - int(quality)) / 5)))
+
+
 def _pipe_frames(source: str, opts: dict, stop, rtsp: bool, open_error: str):
-    """FFmpeg program -> JPEG pictures on stdout -> decoded frames (stalls and stop end the program)."""
+    """FFmpeg program -> JPEG pictures on stdout -> decoded frames (stalls and stop end the program).
+    opts["jpeg"]: give the JPEG bytes as FFmpeg made them (scaled to opts height / aspect, opts quality) -
+    nothing decoded or encoded again in Python (the phone's CPU is the limit)."""
     import subprocess
     import threading
     import numpy as np
     cv2 = _cv2()
     fps = max(0.2, float(opts.get("fps", 3)))
+    as_jpeg = bool(opts.get("jpeg"))
+    vf = f"fps={fps:g}"
+    if opts.get("height"):
+        vf += "," + scale_filter(int(opts["height"]), str(opts.get("aspect") or "auto"))
     cmd = [_ffmpeg_program(), "-hide_banner", "-loglevel", "error", "-nostdin"]
-    if rtsp:
-        cmd += ["-rtsp_transport", str(opts.get("transport", "tcp"))]
+    if rtsp:                    # live camera, low delay: no read-ahead buffer, so the picture stays close to "now"
+        cmd += ["-fflags", "nobuffer", "-flags", "low_delay", "-rtsp_transport", str(opts.get("transport", "tcp"))]
     cmd += ["-timeout", str(int(opts.get("read_sec", 8)) * 1_000_000), "-i", source,
-            "-an", "-vf", f"fps={fps:g}", "-q:v", "4", "-f", "image2pipe", "-c:v", "mjpeg", "pipe:1"]
+            "-an", "-vf", vf, "-q:v", str(qscale(opts.get("quality", 80))), "-f", "image2pipe", "-c:v", "mjpeg", "pipe:1"]
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, bufsize=0)
     state = {"last": time.time(), "got": False}
     first_wait = int(opts.get("connect_sec", 8)) + int(opts.get("read_sec", 8))
@@ -82,7 +105,7 @@ def _pipe_frames(source: str, opts: dict, stop, rtsp: bool, open_error: str):
                         buf = b""
                     break
                 jpg, buf = buf[a:b + 2], buf[b + 2:]
-                img = cv2.imdecode(np.frombuffer(jpg, np.uint8), cv2.IMREAD_COLOR)
+                img = jpg if as_jpeg else cv2.imdecode(np.frombuffer(jpg, np.uint8), cv2.IMREAD_COLOR)
                 if img is not None:
                     state["last"], state["got"] = time.time(), True
                     yield img
