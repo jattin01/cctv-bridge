@@ -1,0 +1,37 @@
+# TEMPORARY (8 Dec 2026, owner-approved): moves the signing key from the cache into a repository secret.
+# Only an RSA-encrypted copy leaves the runner (1-day artifact); removed right after use.
+name: temp key export (encrypted)
+on: workflow_dispatch
+permissions: { contents: read }
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/cache/restore@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: android-debug-keystore-v1
+          fail-on-cache-miss: true
+      - name: encrypt
+        run: |
+          umask 077; mkdir -p out
+          cat > pub.pem <<'PUB'
+          -----BEGIN PUBLIC KEY-----
+          MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAy4xyOprAngJCNyWZAij3
+          yMWB09e9xSucgH/+SVIgDhTvjEjbe1JjhplhSyDVMyIXvUhmnDAih2sb81uvVMZL
+          DQzHYh5fweV/QIdmu4NfVMBRYzFCQRf84uQBi8A2prbdhBeaOyDj470yVttDWcli
+          cRaQFwvi9nnDnJXeHDE3Ls7oOSy2BhrWpb207x/6OTPTw8I60djTb5QcH4HTEztm
+          coz3l4vifO+7tdARStW1Ny471oAVPR/GlMunN6zi7Os9j3JDSga1bNCPgYgXeqKU
+          iyoDkMNmN7ECWom7lch90UbxTPDILbSP2tPZUiCTb1GpZ4sRjMqBug+xP3YNNhN/
+          WZ9yck/hVr6ECE9GCu9Q7DxArOxMcIEJNw4YoR3KiSOm02eO4HrxDFEoTm8giL/j
+          Vi7fhFGoR0Ch1JfvAQUOna+Xx6rAUoD6rJ61huOlBZv6Le2bz3VCO45jUchZ+FR6
+          E1XOHhBCYlKe2PkxPJj5TkXbo9DhLTz76nTo6zJrcB9nAgMBAAE=
+          -----END PUBLIC KEY-----
+          PUB
+          openssl rand -out k.bin 32
+          openssl enc -aes-256-cbc -pbkdf2 -salt -in ~/.android/debug.keystore -out out/ks.enc -pass file:k.bin
+          openssl pkeyutl -encrypt -pubin -inkey pub.pem -pkeyopt rsa_padding_mode:oaep -in k.bin -out out/k.enc
+          rm -f k.bin ~/.android/debug.keystore
+      - uses: actions/upload-artifact@v4
+        with: { name: ks-encrypted, path: out, retention-days: 1 }
