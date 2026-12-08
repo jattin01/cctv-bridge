@@ -129,6 +129,9 @@ class BridgeService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         startInForeground("Starting…")
         holdLocks()
+        // running = switched on, however it was started: comes back after updates / reboots, watched every 15 min
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(KEY_ON, true).apply()
+        scheduleWatchdog(this)
         val code = intent?.getStringExtra(EXTRA_CODE)
         intent?.getStringExtra(EXTRA_PORTAL)?.let { p ->
             if (Regex("^http://127\\.0\\.0\\.1:\\d{2,5}$").matches(p))
