@@ -53,21 +53,21 @@ jobs:
         with: { distribution: temurin, java-version: "17" }
       - uses: gradle/actions/setup-gradle@v4
         with: { gradle-version: "8.11.1" }
-      # The same debug signing key for every build, so a new APK installs over the old one (no uninstall). It lives
-      # in this repository's Actions cache (not in the public code); GitHub drops a cache that is unused for 7 days,
-      # after that one more uninstall is needed.
-      - name: signing key (cached)
-        id: keycache
-        uses: actions/cache@v4
+      # The same signing key for every build, so a new APK installs over the old one (no uninstall). Since 8 Dec 2026
+      # it lives in the repository secret ANDROID_KEYSTORE_B64 (cert SHA-256 5e0adb95...). The old Actions cache entry
+      # is only a fallback; a new key is never generated (that would force every phone to uninstall).
+      - name: signing key (repository secret)
+        env: { KS: "${{ secrets.ANDROID_KEYSTORE_B64 }}" }
+        run: |
+          mkdir -p ~/.android
+          if [ -n "$KS" ]; then printf '%s' "$KS" | base64 -d > ~/.android/debug.keystore; echo "from=secret" >> "$GITHUB_ENV"; fi
+      - name: signing key (cache fallback)
+        if: env.from != 'secret'
+        uses: actions/cache/restore@v4
         with:
           path: ~/.android/debug.keystore
           key: android-debug-keystore-v1
-      - name: new signing key (first build only)
-        if: steps.keycache.outputs.cache-hit != 'true'
-        run: |
-          mkdir -p ~/.android
-          keytool -genkeypair -v -keystore ~/.android/debug.keystore -storepass android -alias androiddebugkey \
-            -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+          fail-on-cache-miss: true
       - name: build
         working-directory: android
         env:
