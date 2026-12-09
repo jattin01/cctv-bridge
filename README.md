@@ -65,6 +65,20 @@ Local status page: `http://127.0.0.1:47652` (only reachable from the computer it
 Everything else — adding devices, choosing channels, frames per second, resolution, restart, update, logs — is done
 remotely from the portal. Settings arrive **signed**; the bridge rejects anything not signed by its portal.
 
+## Internet outages (2.4.0+)
+
+If the portal cannot be reached (internet down, portal restarting, no answer within 8 s) the bridge keeps the
+cameras' pictures on its own disk (1 a second per camera by default, at most 2 hours / 500 MB and never when less
+than 300 MB is free; settings `buffer` in the portal) and sends them after the connection is back, oldest first, at a
+limited rate that always lets live pictures go first. The portal records and indexes them at the time they were
+taken; they are never shown as live. Files: `<data>/buffer/<camera>/*.chunk`.
+
+## Recorder sub-stream (2.4.0+)
+
+Admins can read and change a recorder channel's sub-stream (picture size, pictures a second, bitrate) from the
+portal: Hikvision (ISAPI) and Dahua (CGI). The bridge uses the password it already holds; the portal keeps the values
+from before the first change so they can be restored with one click.
+
 ## Updates
 
 Releases are signed by the portal. With auto-update on, the bridge installs a new version into

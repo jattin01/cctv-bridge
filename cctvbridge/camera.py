@@ -5,6 +5,11 @@ reader / sender pair then sends the camera's main stream sharper and faster, for
 keep the normal pictures). It stops by itself a few seconds after the portal stops asking, so a phone on a home
 line only spends upload on the one camera somebody is looking at.
 
+Portal not reachable (internet down, portal restarting) or not answering within api.PUSH_TIMEOUT: the camera is "offline"
+and its pictures go to the offline buffer (buffer.py, 1 a second by default) instead of being lost; one live picture
+is tried every PROBE_SEC. A picture is either sent live or kept, never both (the sender keeps them while offline;
+the reader only while a live picture is stuck on its way, and then takes that picture out of the live slot). The first one the portal takes ends it; the BacklogUploader sends the kept pictures later.
+
 Reconnects by itself with a growing wait (retry policy from the portal); never logs passwords."""
 from __future__ import annotations
 
@@ -17,6 +22,9 @@ from .profiles import mask
 
 log = logging.getLogger("cctv-bridge")
 ASPECTS = {"16:9": 16 / 9, "4:3": 4 / 3}
+PROBE_SEC = 5.0          # while the portal is away: try one live picture this often
+SLOW_PUSH_SEC = 2.0      # a picture on its way longer than this: the reader starts keeping pictures (buffer)
+RETRY_STATUS = (500, 502, 503, 504)      # portal restarting / proxy without the app: like "not reachable"
 
 
 def fit(frame, height: int, aspect: str = "auto"):
@@ -55,15 +63,22 @@ def _retry_after(r, default: float) -> float:
 
 class CameraWorker:
     def __init__(self, key: str, name: str, kind: str, source: str, registry, portal, settings: dict,
-                 view_source: str | None = None) -> None:
+                 view_source: str | None = None, buffer=None) -> None:
         self.key, self.name, self.kind, self.source = key, name, kind, source
         self.view_source = view_source                 # main stream for the big view (None: same as source)
         self.registry, self.portal = registry, portal
+        self.buffer = buffer                           # OfflineBuffer (None: pictures are lost while offline)
         self.camera_id: str | None = None
+        self.offline_since = 0.0                       # portal not reachable since (0 = sending live)
+        self._probe_at = 0.0
+        self._push_started = 0.0                       # a live picture is on its way since (0 = none)
+        self.push_ms: float | None = None              # time the portal takes per picture (moving average)
+        self.kept = 0                                  # pictures put in the offline buffer
         self.opts: dict = {}
         self._gen = threading.Event()                  # set: the running reader starts again with new settings
         self.apply(settings)
         self._frame = None
+        self._frame_at = 0.0
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self.ok, self.error, self.sent, self.real_fps = False, "starting", 0, 0.0
@@ -88,6 +103,10 @@ class CameraWorker:
     def status(self) -> dict:
         st = {"key": self.key, "name": self.name, "kind": self.kind, "ok": self.ok, "fps": round(self.real_fps, 1),
               "sent": self.sent, "error": self.error, "reconnects": self.reconnects}
+        if self.offline_since:
+            st["offline_sec"] = round(time.time() - self.offline_since)
+        if self.kept:
+            st["kept"] = self.kept
         v = self.view
         if v is not None and v.alive:
             st["view_fps"] = round(v.real_fps, 1)
@@ -103,9 +122,15 @@ class CameraWorker:
             try:
                 conn = self.registry.for_source(self.source)
                 for frame in conn.frames(self.source, dict(self.opts), gen):
+                    now = time.time()
                     with self._lock:
-                        self._frame = frame
-                    self.last_frame_at = time.time()
+                        self._frame, self._frame_at = frame, now
+                    self.last_frame_at = now
+                    if not self.offline_since and self._push_started and now - self._push_started > SLOW_PUSH_SEC \
+                            and self._keep(frame, now):
+                        with self._lock:                   # kept: it must not also go live after the stuck one
+                            if self._frame is frame:
+                                self._frame = None
                     if gen.is_set():
                         break
                 if self._stop.is_set():
@@ -130,6 +155,39 @@ class CameraWorker:
             if sleep_until(self._stop, wait):
                 return
 
+    def degraded(self, now: float | None = None) -> bool:
+        """The portal cannot take live pictures right now (offline, or the last one is stuck on its way)."""
+        now = time.time() if now is None else now
+        return bool(self.offline_since or (self._push_started and now - self._push_started > SLOW_PUSH_SEC))
+
+    def _keep(self, frame, at: float) -> bool:
+        """Into the offline buffer (at the buffer's own rate). True = kept."""
+        b, cid = self.buffer, self.camera_id
+        if b is None or not cid or not b.wants(cid, at):
+            return False
+        try:
+            data = _encode(frame, self.height, self.quality, self.aspect)
+            if data and b.add(cid, at, data):
+                self.kept += 1
+                return True
+        except Exception as e:  # noqa: BLE001 - keeping pictures must never stop the camera
+            log.warning("%s: offline buffer: %s", self.name, e)
+        return False
+
+    def _went_offline(self, why: str) -> None:
+        now = time.time()
+        self.ok, self.error = False, why
+        if not self.offline_since:
+            self.offline_since = now
+            if self.buffer is not None and self.buffer.cfg.get("enabled"):
+                log.warning("%s: %s - keeping pictures on this device until it is back", self.name, why)
+        self._probe_at = now + PROBE_SEC
+
+    def _back_online(self) -> None:
+        if self.offline_since:
+            log.warning("%s: portal reachable again after %.0f s", self.name, time.time() - self.offline_since)
+        self.offline_since = 0.0
+
     def _sender(self) -> None:
         import requests
         while not self._stop.is_set():
@@ -139,13 +197,21 @@ class CameraWorker:
                 self._stop.wait(2)
                 continue
             with self._lock:
-                frame, self._frame = self._frame, None
+                frame, at, self._frame = self._frame, self._frame_at, None
+            if frame is not None and self.offline_since and t0 < self._probe_at:
+                self._keep(frame, at)              # portal away: keep it; one live try again at _probe_at
+                frame = None
             if frame is not None:
                 data = _encode(frame, self.height, self.quality, self.aspect)
                 if data:
+                    self._push_started = time.time()
                     try:
                         r = self.portal.push(self.camera_id, data)
+                        took = time.time() - self._push_started
                         if r.status_code == 200:
+                            self._back_online()
+                            self.push_ms = round(took * 1000 if self.push_ms is None
+                                                 else self.push_ms + 0.2 * (took * 1000 - self.push_ms))
                             self.sent += 1
                             self._n += 1
                             self.ok, self.error = True, ""
@@ -153,8 +219,13 @@ class CameraWorker:
                                 self.real_fps, self._t, self._n = self._n / (time.time() - self._t), time.time(), 0
                             self._answer(r)
                         elif r.status_code == 429:         # portal busy: wait as long as it says (not 3 s)
+                            self._back_online()
                             self._stop.wait(_retry_after(r, 1.0))
+                        elif r.status_code in RETRY_STATUS:
+                            self._keep(frame, at)
+                            self._went_offline(f"portal not answering (HTTP {r.status_code})")
                         else:
+                            self._back_online()
                             self.ok = False
                             try:
                                 self.error = f"portal: {r.json().get('detail')}"
@@ -162,8 +233,10 @@ class CameraWorker:
                                 self.error = f"portal: HTTP {r.status_code}"
                             self._stop.wait(20 if r.status_code in (401, 404, 409) else 3)
                     except requests.RequestException as e:
-                        self.ok, self.error = False, f"portal not reachable ({type(e).__name__})"
-                        self._stop.wait(5)
+                        self._keep(frame, at)
+                        self._went_offline(f"portal not reachable ({type(e).__name__})")
+                    finally:
+                        self._push_started = 0.0
             elif self.ok and time.time() - self.last_frame_at > 20:
                 self.ok, self.real_fps = False, 0.0
             self._stop.wait(max(0.0, 1.0 / self.fps - (time.time() - t0)))

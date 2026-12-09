@@ -9,6 +9,7 @@ from urllib.parse import quote
 from . import __version__
 
 log = logging.getLogger("cctv-bridge")
+PUSH_TIMEOUT = 8.0       # a live picture not taken within this: the portal counts as away (offline buffer)
 
 
 class ApiError(RuntimeError):
@@ -112,5 +113,11 @@ class Portal:
         headers = {"Content-Type": "image/jpeg"}
         if view:
             headers["X-CCTV-View"] = "1"
-        return self.s.post(f"{self.url}/api/bridge/push/{quote(camera_id, safe='')}", data=jpeg, timeout=10,
+        return self.s.post(f"{self.url}/api/bridge/push/{quote(camera_id, safe='')}", data=jpeg, timeout=PUSH_TIMEOUT,
                            headers=headers)
+
+    def backfill(self, camera_id: str, body: bytes):
+        """Pictures kept while the portal was away (buffer.pack records), oldest first. Recorded at their own time,
+        never shown as live."""
+        return self.s.post(f"{self.url}/api/bridge/v2/backfill/{quote(camera_id, safe='')}", data=body, timeout=60,
+                           headers={"Content-Type": "application/x-cctv-frames"})

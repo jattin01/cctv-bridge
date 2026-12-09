@@ -76,7 +76,7 @@ def status() -> str:
     ok = sum(1 for w in list(ag.workers.values()) if w.ok)
     return json.dumps({"running": _thread is not None and _thread.is_alive(), "paired": ag.ident.paired,
                        "bridge_id": ag.ident.bridge_id, "site": ag.ident.site, "message": ag.message,
-                       "cameras": len(ag.workers), "cameras_ok": ok})
+                       "cameras": len(ag.workers), "cameras_ok": ok, "backlog": ag.buffer.stats()["frames"]})
 
 
 def stop() -> None:

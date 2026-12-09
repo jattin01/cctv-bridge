@@ -5,7 +5,8 @@
     paired     -> fetch the signed config -> run one worker per camera -> heartbeat every ~10 s (health, cameras,
                   warnings) -> long-poll for commands (scan, test a device, restart, update, upload logs)
 
-Everything is outgoing HTTPS. If the portal is unreachable the cameras keep their last config and it retries.
+Everything is outgoing HTTPS. If the portal is unreachable the cameras keep their last config and it retries; their
+pictures go to the offline buffer (buffer.py) and are sent after the portal is back, oldest first, at a limited rate.
 """
 from __future__ import annotations
 
@@ -19,6 +20,7 @@ from datetime import datetime, timezone
 from . import __version__, crypto, devices, discovery, sysinfo, updater
 from . import logs as logmod
 from .api import ApiError, Portal, Unauthorized
+from .buffer import BUFFER_DEFAULTS, BacklogUploader, OfflineBuffer
 from .camera import CameraWorker
 from .connectors import default_registry
 from .state import Identity, Keys, LocalState, home, read_json, write_json
@@ -28,7 +30,7 @@ DEFAULT_SERVER = os.environ.get("CCTV_SERVER", "https://cctv-agent.welovegoogle.
 BUILTIN_SETTINGS = {"fps": 3.0, "height": 720, "quality": 75, "aspect": "auto", "heartbeat_sec": 10, "max_cameras": 32, "transport": "tcp",
                     "discovery": {"enabled": True, "every_min": 10, "subnets": [], "onvif": True, "webcams": False},
                     "retry": {"initial_sec": 3, "max_sec": 60}, "timeouts": {"connect_sec": 8, "read_sec": 8},
-                    "log_level": "INFO"}
+                    "log_level": "INFO", "buffer": dict(BUFFER_DEFAULTS)}
 
 
 class Agent:
@@ -62,6 +64,10 @@ class Agent:
         self._pool = cf.ThreadPoolExecutor(max_workers=4, thread_name_prefix="cmd")
         self._config_lock = threading.Lock()
         self._load_cached_config()
+        # camera ids the portal gave (kept: after a restart without internet the pictures still have their camera)
+        self.ids.update({k: v for k, v in read_json(self.home / "ids.json").items() if isinstance(v, str)})
+        self.buffer = OfflineBuffer(self.home / "buffer", self.settings)
+        self.backlog = BacklogUploader(self.buffer, lambda: self.portal if self.ident.paired else None, self.live_busy)
 
     # ------------------------------------------------------------ pairing
     def pair(self, code: str, server: str | None = None) -> dict:
@@ -139,6 +145,7 @@ class Agent:
             write_json(self.home / "config.json", signed)
             self.config = doc
             self.settings = {**BUILTIN_SETTINGS, **(doc.get("settings") or {})}
+            self.buffer.configure(self.settings)
             logging.getLogger().setLevel(getattr(logging, self.settings.get("log_level", "INFO"), logging.INFO))
             log.info("Config version %s applied (%d device(s))", doc.get("version"), len(doc.get("devices") or []),
                      extra={"ship": True})
@@ -202,7 +209,7 @@ class Agent:
                 w = self.workers.get(key)
                 if w is None:
                     w = CameraWorker(key, c["name"], c["kind"], c["source"], self.registry, self.portal, self.settings,
-                                     c.get("view_source"))
+                                     c.get("view_source"), buffer=self.buffer)
                     w.camera_id = c["camera_id"] or self.ids.get(key)
                     w.start()
                     self.workers[key] = w
@@ -224,8 +231,9 @@ class Agent:
 
     def heartbeat(self) -> None:
         sent_logs = self.shipper.drain()
+        metrics = {**sysinfo.metrics(self.home), **self.backlog_report()}
         body = {**_sysinfo(), "started_at": self.started_at.isoformat(), "applied_version": int(self.config.get("version") or 0),
-                "metrics": sysinfo.metrics(self.home), "cameras": self.camera_report(), "logs": sent_logs}
+                "metrics": metrics, "cameras": self.camera_report(), "logs": sent_logs}
         found = self.pending_discovered
         if found is not None:
             body["discovered"] = found[:256]
@@ -238,7 +246,13 @@ class Agent:
         if found is not None and self.pending_discovered is found:
             self.pending_discovered = None
         self.ident.site, self.ident.name = d.get("site") or self.ident.site, d.get("name") or self.ident.name
-        self.ids.update(d.get("cameras") or {})
+        new_ids = {k: v for k, v in (d.get("cameras") or {}).items() if v}
+        if any(self.ids.get(k) != v for k, v in new_ids.items()):
+            self.ids.update(new_ids)
+            try:
+                write_json(self.home / "ids.json", self.ids)
+            except OSError as e:
+                log.warning("Could not save camera ids: %s", e)
         with self._lock:
             for key, w in self.workers.items():
                 if self.ids.get(key):
@@ -265,6 +279,9 @@ class Agent:
         n = len(self.workers)
         ok = sum(1 for w in self.workers.values() if w.ok)
         self.message = f"Connected to “{self.ident.site}” · {ok}/{n} camera(s) sending"
+        bs = self.buffer.stats()
+        if bs["frames"]:
+            self.message += f" · sending {bs['frames']} kept picture(s) from {_dur(bs['oldest_sec'])} ago"
         from .netbind import wifi_report
         w = wifi_report()
         if w.get("wifi_state") in ("left", "off"):
@@ -294,6 +311,21 @@ class Agent:
                 pwd = self.keys.open_sealed(args.get("secret") or "", self.ident.bridge_id)
                 extra = (self.config.get("profiles") or []) + self.registry.profiles
                 ok, result = devices.test(args, pwd, self.registry, self.settings, extra)
+            elif kind == "stream_settings":           # read / change a recorder channel's sub-stream (dvrstream.py)
+                from . import dvrstream
+                dev = next((d for d in self.config.get("devices") or [] if int(d.get("id") or 0) == int(args.get("device_id") or -1)), None)
+                if dev is None:
+                    raise RuntimeError("this bridge does not have that device (settings not loaded yet?)")
+                pwd = self.keys.open_sealed(dev.get("secret") or "", self.ident.bridge_id)
+                try:
+                    result = dvrstream.run(dev, pwd, int(args.get("channel") or 1), args.get("set") or None)
+                except dvrstream.Unsupported as e:
+                    ok, result = False, {"message": str(e), "unsupported": True}
+                else:
+                    result["message"] = "changed" if args.get("set") else "read"
+                    if args.get("set"):
+                        log.warning("Sub-stream of %s channel %s changed by the portal", dev.get("name"), args.get("channel"),
+                                    extra={"ship": True})
             elif kind == "reload_config":
                 self.fetch_config()
                 result = {"message": f"config version {self.config.get('version')} applied"}
@@ -342,6 +374,30 @@ class Agent:
         finally:
             self.scanning = False
 
+    # ------------------------------------------------------------ offline buffer
+    def live_busy(self) -> str:
+        """Why the backlog must wait now ("" = it may send): live pictures always go first."""
+        with self._lock:
+            ws = list(self.workers.values())
+        if any(w.degraded() for w in ws):
+            return "portal not reachable"
+        slow = [w.push_ms for w in ws if w.ok and w.push_ms is not None]
+        if slow and max(slow) > 1500:
+            return "live pictures slow"
+        if time.time() - self.last_heartbeat > 3 * int(self.settings.get("heartbeat_sec") or 10) + 5:
+            return "no heartbeat"
+        return ""
+
+    def backlog_report(self) -> dict:
+        """Numbers for the portal (heartbeat metrics) and the local page."""
+        bs = self.buffer.stats()
+        with self._lock:
+            offline = sum(1 for w in self.workers.values() if w.offline_since)
+        return {"backlog_frames": bs["frames"], "backlog_mb": bs["mb"], "backlog_oldest_sec": bs["oldest_sec"],
+                "backlog_sent": bs["sent"], "backlog_dropped": bs["dropped"], "backlog_kbps": self.backlog.rate_kbps,
+                "backlog_state": self.backlog.state[:40], "cameras_offline": offline,
+                "buffer_on": bool(self.buffer.cfg["enabled"])}
+
     # ------------------------------------------------------------ loops
     def _heartbeat_loop(self) -> None:
         fails = 0
@@ -356,6 +412,9 @@ class Agent:
             except (ApiError, crypto.CryptoError) as e:
                 fails += 1
                 self.message = f"Portal: {e}"
+                bs = self.buffer.stats()
+                if bs["frames"]:
+                    self.message += f" · keeping pictures on this device ({bs['frames']}, {bs['mb']} MB, {_dur(bs['oldest_sec'])})"
                 log.warning("Heartbeat failed: %s", e)
             except Exception:  # noqa: BLE001
                 fails += 1
@@ -422,17 +481,25 @@ class Agent:
                        ((self._heartbeat_loop, "heartbeat"), (self._command_loop, "commands"), (self._scan_loop, "scan"))]
             for t in threads:
                 t.start()
+            self.backlog.start()
             while not self.stop.is_set() and self.ident.paired:
                 self.stop.wait(1)
         with self._lock:
             for w in self.workers.values():
                 w.stop()
+        self.backlog.stop()
+        self.buffer.close()
         log.warning("CCTV Bridge stopped")
         return self.exit_code
 
     def shutdown(self, code: int = 0) -> None:
         self.exit_code = code
         self.stop.set()
+
+
+def _dur(sec: float) -> str:
+    sec = int(sec or 0)
+    return f"{sec // 3600} h {sec % 3600 // 60} min" if sec >= 3600 else f"{max(1, sec // 60)} min"
 
 
 def _sysinfo() -> dict:
