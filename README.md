@@ -140,10 +140,10 @@ Limits on the bridge as well: one request per camera every 5 s, 12 per minute, o
 the site is at its upload limit; a request past its deadline is dropped (`{status: "skipped", reason}`). Nothing is
 written to disk; no video leaves the site. Off unless the portal's service team switches it on for a site.
 
-## Android app updates (app 1.0.18+)
+## Android app updates (app 1.0.17+)
 
 Permanent link: `<portal>/bridge/android/latest.apk` (page with QR code: `<portal>/bridge`). The app checks
 `<portal>/bridge/latest.json` when it starts and every 3 hours, downloads a newer APK in the background, checks its
 SHA-256, package name, version and signing certificate, and shows "Update ready - tap to install" until it is
 installed. Android asks for one tap per update for apps outside the Play Store (no silent install without the Play
-Store or device-owner mode). Apps up to 1.0.17 update from this repository's release instead.
+Store or device-owner mode). Apps up to 1.0.16 update from this repository's release instead (they then get 1.0.17+).
