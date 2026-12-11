@@ -75,7 +75,7 @@ jobs:
           APP_VERSION_NAME: 1.0.${{ github.run_number }}
         run: |
           set -o pipefail
-          gradle --no-daemon assembleDebug 2>&1 | tee /tmp/g.log || {
+          gradle --no-daemon assembleDebug testDebugUnitTest 2>&1 | tee /tmp/g.log || {
             t=$( (grep -B2 -A12 "What went wrong" /tmp/g.log; grep -E "^e: |error:|Caused by|ERROR" /tmp/g.log | head -20; echo "== last lines"; tail -40 /tmp/g.log) | grep -v "^\s*$" | head -90 | cut -c1-250)
             echo "::error title=gradle::$(echo "$t" | sed ':a;N;$!ba;s/%/%25/g;s/\n/%0A/g')"; exit 1; }
       - name: rename
@@ -149,6 +149,9 @@ jobs:
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
       - name: test cameras + mock portal
+        env:
+          NEW_APK: ${{ github.workspace }}/apk/CCTV-1.0.${{ github.run_number }}-test.apk
+          APP_CODE: ${{ github.run_number }}
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg >/dev/null
           python -m pip install -q cryptography==42.0.8
@@ -158,6 +161,7 @@ jobs:
         env:
           NEW_APK: ${{ github.workspace }}/apk/CCTV-1.0.${{ github.run_number }}-test.apk
           PREV_APK: ${{ github.workspace }}/apk/prev/CCTV-previous.apk
+          APP_CODE: ${{ github.run_number }}
         with:
           api-level: 34
           target: google_apis

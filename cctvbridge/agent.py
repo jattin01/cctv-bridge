@@ -68,6 +68,10 @@ class Agent:
         self.ids.update({k: v for k, v in read_json(self.home / "ids.json").items() if isinstance(v, str)})
         self.buffer = OfflineBuffer(self.home / "buffer", self.settings)
         self.backlog = BacklogUploader(self.buffer, lambda: self.portal if self.ident.paired else None, self.live_busy)
+        from .stills import Stills
+        self.stills = Stills(self)                    # hi-res stills from the main stream, on the portal's request
+        self.site_limits: dict = {}                   # the site's upload limit + use (from the heartbeat answer)
+        self.clock_offset_ms: int | None = None       # portal clock - this clock, measured at heartbeats
 
     # ------------------------------------------------------------ pairing
     def pair(self, code: str, server: str | None = None) -> dict:
@@ -183,7 +187,8 @@ class Agent:
                     except Exception:  # noqa: BLE001 - no main stream address: the view uses the normal one
                         view = None
                 out[key] = {"name": ch.get("name") or f"{dev['name']} CH{ch['channel']}", "kind": dev["kind"],
-                            "source": src, "camera_id": ch.get("camera_id"), "view_source": view}
+                            "source": src, "camera_id": ch.get("camera_id"), "view_source": view,
+                            "main_source": src if stream == "main" else view}
         for c in self.local.cameras:
             if c.enabled and c.source:
                 try:
@@ -211,6 +216,7 @@ class Agent:
                     w = CameraWorker(key, c["name"], c["kind"], c["source"], self.registry, self.portal, self.settings,
                                      c.get("view_source"), buffer=self.buffer)
                     w.camera_id = c["camera_id"] or self.ids.get(key)
+                    w.main_source = c.get("main_source")
                     w.start()
                     self.workers[key] = w
                     log.info("Sending %s", c["name"], extra={"ship": True})
@@ -218,6 +224,7 @@ class Agent:
                     w.apply(self.settings)
                     w.name = c["name"]
                     w.view_source = c.get("view_source")
+                    w.main_source = c.get("main_source")
                     if c["camera_id"]:
                         w.camera_id = c["camera_id"]
 
@@ -237,12 +244,17 @@ class Agent:
         found = self.pending_discovered
         if found is not None:
             body["discovered"] = found[:256]
+        t0 = time.time()
         try:
             d = self.portal.heartbeat(body)
         except Exception:
             self.shipper.give_back(sent_logs)
             raise
-        self.last_heartbeat = time.time()
+        self.last_heartbeat = t1 = time.time()
+        if isinstance(d.get("server_time_ms"), (int, float)) and t1 - t0 < 2:     # clock offset (+- half the trip)
+            self.clock_offset_ms = int(d["server_time_ms"] - (t0 + t1) * 500)
+        if isinstance(d.get("site_limits"), dict):
+            self.site_limits = d["site_limits"]
         if found is not None and self.pending_discovered is found:
             self.pending_discovered = None
         self.ident.site, self.ident.name = d.get("site") or self.ident.site, d.get("name") or self.ident.name
@@ -297,7 +309,19 @@ class Agent:
             self._seen_cmds.add(cid)
             if len(self._seen_cmds) > 2000:
                 self._seen_cmds = set(sorted(self._seen_cmds)[-500:])
+        if c.get("kind") == "still":                  # own thread: never waits behind a scan (deadline ~1.5 s)
+            threading.Thread(target=self._do_still, args=(c,), daemon=True, name="still").start()
+            return
         self._pool.submit(self._do_command, c)
+
+    def _do_still(self, c: dict) -> None:
+        cid = int(c.get("id") or 0)
+        try:
+            ok, result = self.stills.handle(c.get("args") or {})
+        except Exception as e:  # noqa: BLE001
+            log.warning("Still failed: %s", e)
+            ok, result = True, {"status": "skipped", "reason": "error", "message": str(e)[:200]}
+        self._finish(cid, ok, result)
 
     def _do_command(self, c: dict) -> None:
         kind, args, cid = c.get("kind"), c.get("args") or {}, int(c.get("id") or 0)
@@ -487,6 +511,7 @@ class Agent:
         with self._lock:
             for w in self.workers.values():
                 w.stop()
+        self.stills.stop()
         self.backlog.stop()
         self.buffer.close()
         log.warning("CCTV Bridge stopped")

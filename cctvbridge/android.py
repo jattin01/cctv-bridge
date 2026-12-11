@@ -12,7 +12,8 @@ _thread: threading.Thread | None = None
 _lock = threading.Lock()
 
 
-def start(home: str, server: str, os_name: str, host: str, ffmpeg: str = "", lan_ips: str = "", code: str = "") -> str:
+def start(home: str, server: str, os_name: str, host: str, ffmpeg: str = "", lan_ips: str = "", code: str = "",
+          app_version: str = "") -> str:
     """Start the bridge (once). With a code: pair with it (first start pairs straight away, no claim code)."""
     global _agent, _thread
     with _lock:
@@ -21,6 +22,8 @@ def start(home: str, server: str, os_name: str, host: str, ffmpeg: str = "", lan
         os.environ["CCTV_BRIDGE_OS"] = os_name
         os.environ["CCTV_BRIDGE_HOST"] = host
         os.environ["CCTV_BRIDGE_LAN_IPS"] = lan_ips
+        if app_version:
+            os.environ["CCTV_APP_VERSION"] = app_version
         if ffmpeg:
             os.environ["CCTV_FFMPEG"] = ffmpeg
         os.environ["CCTV_LAN_BIND"] = "1"

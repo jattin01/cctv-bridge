@@ -128,3 +128,22 @@ should use this agent.
 ## Licence
 
 Apache License 2.0 — see `LICENSE`.
+
+## Hi-res stills (2.5.0+)
+
+The portal's AI normally sees the cameras' small sub-stream. To recognise small things it can ask the bridge, over
+the normal command channel, for a still from the camera's **main** stream: command `still` with normalised boxes.
+The bridge opens the main stream only while such requests come in (30 s after the last one), cuts each box out at
+the main stream's own resolution (+15 % around it, long side at most 640 px; or one whole picture, at most 1920 px),
+and uploads the JPEGs with their SHA-256 to `POST /api/bridge/stills/<request_id>` (multipart, bridge token).
+Limits on the bridge as well: one request per camera every 5 s, 12 per minute, one per tracked object, nothing while
+the site is at its upload limit; a request past its deadline is dropped (`{status: "skipped", reason}`). Nothing is
+written to disk; no video leaves the site. Off unless the portal's service team switches it on for a site.
+
+## Android app updates (app 1.0.18+)
+
+Permanent link: `<portal>/bridge/android/latest.apk` (page with QR code: `<portal>/bridge`). The app checks
+`<portal>/bridge/latest.json` when it starts and every 3 hours, downloads a newer APK in the background, checks its
+SHA-256, package name, version and signing certificate, and shows "Update ready - tap to install" until it is
+installed. Android asks for one tap per update for apps outside the Play Store (no silent install without the Play
+Store or device-owner mode). Apps up to 1.0.17 update from this repository's release instead.

@@ -66,6 +66,8 @@ class CameraWorker:
                  view_source: str | None = None, buffer=None) -> None:
         self.key, self.name, self.kind, self.source = key, name, kind, source
         self.view_source = view_source                 # main stream for the big view (None: same as source)
+        self.main_source: str | None = None            # main stream for hi-res stills (None: not known)
+        self.peek = None                               # newest picture read (its size, for stills)
         self.registry, self.portal = registry, portal
         self.buffer = buffer                           # OfflineBuffer (None: pictures are lost while offline)
         self.camera_id: str | None = None
@@ -125,6 +127,7 @@ class CameraWorker:
                     now = time.time()
                     with self._lock:
                         self._frame, self._frame_at = frame, now
+                    self.peek = frame
                     self.last_frame_at = now
                     if not self.offline_since and self._push_started and now - self._push_started > SLOW_PUSH_SEC \
                             and self._keep(frame, now):
@@ -220,6 +223,11 @@ class CameraWorker:
                             self._answer(r)
                         elif r.status_code == 429:         # portal busy: wait as long as it says (not 3 s)
                             self._back_online()
+                            if r.headers.get("X-CCTV-Limit"):  # the site's upload limit: say so (camera error)
+                                try:
+                                    self.error = f"portal: {r.json().get('detail')}"
+                                except ValueError:
+                                    self.error = "portal: upload limit of this site reached"
                             self._stop.wait(_retry_after(r, 1.0))
                         elif r.status_code in RETRY_STATUS:
                             self._keep(frame, at)

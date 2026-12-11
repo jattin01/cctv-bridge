@@ -27,7 +27,9 @@ def system_info() -> dict:
     # the Android app says what it runs on (Python there only sees "Linux" and the host name "localhost")
     return {"host": (os.environ.get("CCTV_BRIDGE_HOST") or socket.gethostname())[:120],
             "os": (os.environ.get("CCTV_BRIDGE_OS") or f"{platform.system()} {platform.release()}")[:60],
-            "arch": platform.machine()[:30], "version": __version__}
+            "arch": platform.machine()[:30], "version": __version__,
+            # the Android app's own version ("1.0.18 (18)"), so the portal can tell which phones need the new app
+            **({"app_version": os.environ["CCTV_APP_VERSION"][:40]} if os.environ.get("CCTV_APP_VERSION") else {})}
 
 
 class Portal:
@@ -115,6 +117,13 @@ class Portal:
             headers["X-CCTV-View"] = "1"
         return self.s.post(f"{self.url}/api/bridge/push/{quote(camera_id, safe='')}", data=jpeg, timeout=PUSH_TIMEOUT,
                            headers=headers)
+
+    def stills(self, request_id: str, meta: dict, jpegs: list[bytes]) -> dict:
+        """Hi-res stills asked for by the portal (stills.py): multipart, meta JSON + still0..n JPEGs."""
+        import json
+        files = [("meta", (None, json.dumps(meta, separators=(",", ":")), "application/json"))]
+        files += [(f"still{i}", (f"still{i}.jpg", d, "image/jpeg")) for i, d in enumerate(jpegs)]
+        return self._call("POST", f"/api/bridge/stills/{quote(request_id, safe='')}", files=files, timeout=15).json()
 
     def backfill(self, camera_id: str, body: bytes):
         """Pictures kept while the portal was away (buffer.pack records), oldest first. Recorded at their own time,

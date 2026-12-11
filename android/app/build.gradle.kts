@@ -73,4 +73,7 @@ chaquopy {
 dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.activity:activity-ktx:1.9.3")
+    // JVM unit tests of the update decisions (UpdateRulesTest): the real org.json instead of Android's stub
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
 }

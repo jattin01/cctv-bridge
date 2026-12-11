@@ -252,17 +252,19 @@ class MainActivity : ComponentActivity() {
         val card = updateCard ?: return
         val i = Updater.info()
         val st = i.optString("state")
-        val show = Updater.available() && !isTv() && permScreen == null && (!updateClosed || st in setOf("downloading", "installing", "error"))
+        val show = Updater.available() && !isTv() && permScreen == null &&
+            (!updateClosed || Updater.required() || st in setOf("downloading", "installing", "error"))
         card.visibility = if (show) View.VISIBLE else View.GONE
         if (!show) return
         updateText?.text = when (st) {
             "downloading" -> "Downloading the update… ${i.optInt("progress")}%"
             "installing" -> "Installing… tap Update / Install when Android asks"
             "error" -> "Update did not work: ${i.optString("error").take(80)}"
-            else -> "Update available — CCTV ${i.optString("version")}"
+            "ready" -> "CCTV ${i.optString("version")} is ready — tap Install"
+            else -> if (Updater.required()) "Update required — CCTV ${i.optString("version")}" else "Update available — CCTV ${i.optString("version")}"
         }
         updateBtn?.visibility = if (st == "downloading" || st == "installing") View.GONE else View.VISIBLE
-        updateBtn?.text = if (st == "error") "Try again" else "Update"
+        updateBtn?.text = when (st) { "error" -> "Try again"; "ready" -> "Install"; else -> "Update" }
     }
 
     override fun onResume() {
@@ -457,6 +459,20 @@ class MainActivity : ComponentActivity() {
         if (savedInstanceState != null) web.restoreState(savedInstanceState) else web.loadUrl(startUrl())
         if (!isTv() && !Perms.done(this)) showPermissionScreen()             // the portal loads behind it meanwhile
         showUpdateCard()
+        installFromNotification(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        installFromNotification(intent)
+    }
+
+    /** "Update ready - tap to install" notification: install now (Android asks for one tap). */
+    private fun installFromNotification(i: Intent?) {
+        if (i?.action != Updater.ACTION_INSTALL) return
+        i.action = null
+        updateClosed = false
+        if (Updater.available()) beginUpdate() else Updater.check(this, force = true)
     }
 
     /** TV boxes start in TV mode (#/tv); phones open the dashboard. */

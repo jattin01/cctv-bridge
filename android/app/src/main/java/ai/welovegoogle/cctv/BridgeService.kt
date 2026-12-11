@@ -203,7 +203,7 @@ class BridgeService : Service() {
                         else "${Build.MANUFACTURER} ${Build.MODEL}"
             val portal = getSharedPreferences(PREFS, MODE_PRIVATE).getString(KEY_PORTAL, null) ?: BuildConfig.PORTAL_URL
             mod.callAttr("start", home, portal, "Android ${Build.VERSION.RELEASE} ($model)".take(60),
-                name, ffmpeg, wifiAddresses(), code ?: "")
+                name, ffmpeg, wifiAddresses(), code ?: "", "${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
             lastError = ""
             this.mod = mod
             pushWifi()
@@ -234,8 +234,8 @@ class BridgeService : Service() {
                         else -> "${s.optString("site")}: ${s.optInt("cameras")} camera(s) · ${s.optString("message").take(60)}"
                     }
                     main.post { startInForeground(text) }
-                    Updater.check(this)                       // at most every 6 hours
-                    if (Updater.available()) main.post { updateNote() }
+                    Updater.check(this)                       // at start, then every 3 hours
+                    main.post { updateNote() }
                 } catch (e: Exception) { Log.w(TAG, "status", e) }
                 Thread.sleep(15_000)
             }
@@ -292,22 +292,42 @@ class BridgeService : Service() {
         else startForeground(NOTE_ID, n)
     }
 
-    /** "Update available" (once per version): tapping it opens the app, which shows the Update card. */
+    @Volatile private var noteKey = ""
+
+    /** "Update available / ready - tap to install": stays (ongoing) until the new version is installed; tapping it
+     *  opens the app, which installs the downloaded + checked file (Android asks for one tap). */
     private fun updateNote() {
-        val code = Updater.info().optInt("code")
-        val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
-        if (code <= 0 || prefs.getInt("update_noted", 0) == code) return
-        prefs.edit().putInt("update_noted", code).apply()
         val nm = getSystemService(NotificationManager::class.java)
+        if (!Updater.available()) {
+            if (noteKey.isNotEmpty()) { nm.cancel(UPDATE_ID); noteKey = "" }
+            return
+        }
+        val i = Updater.info()
+        val st = i.optString("state")
+        if (st == "checking" || st == "downloading" || st == "installing") return
+        val key = "${i.optInt("code")}|$st|${Updater.required()}"
+        if (key == noteKey) return
+        noteKey = key
         if (nm.getNotificationChannel(ALERT_CHANNEL) == null) {
             nm.createNotificationChannel(NotificationChannel(ALERT_CHANNEL, "Needs attention", NotificationManager.IMPORTANCE_DEFAULT))
         }
-        val open = PendingIntent.getActivity(this, 3, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+        val open = PendingIntent.getActivity(this, 3, Intent(this, MainActivity::class.java).setAction(Updater.ACTION_INSTALL),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        val v = i.optString("version")
+        val title = when {
+            Updater.required() -> "CCTV app update required"
+            st == "ready" -> "CCTV update ready - tap to install"
+            else -> "CCTV app update available"
+        }
+        val text = if (st == "ready") "Version $v is downloaded and checked. Tap, then Install - your cameras stay connected."
+                   else "Tap to update to $v - your cameras stay connected."
         nm.notify(UPDATE_ID, Notification.Builder(this, ALERT_CHANNEL)
             .setSmallIcon(android.R.drawable.stat_sys_download_done)
-            .setContentTitle("CCTV app update available")
-            .setContentText("Tap to update to ${Updater.info().optString("version")} - your cameras stay connected.")
-            .setContentIntent(open).setAutoCancel(true).build())
+            .setContentTitle(title).setContentText(text)
+            .setStyle(Notification.BigTextStyle().bigText(text))
+            .setContentIntent(open).setOngoing(true).setOnlyAlertOnce(true)
+            .addAction(Notification.Action.Builder(null, "Install", open).build())
+            .build())
     }
 
     override fun onDestroy() {

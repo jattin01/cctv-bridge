@@ -79,6 +79,20 @@ st "d['frames']"
 if wait_for 30 "d['last'].get('wifi_state')=='ok'"; then ok "Wi-Fi state reported (ok)"; else bad "Wi-Fi state not reported: $(st "d['last'].get('wifi_state')")"; fi
 adb shell dumpsys activity services $PKG | grep -q "BridgeService" && ok "foreground service running" || bad "service not running"
 adb shell dumpsys jobscheduler | grep -q "$PKG/.BridgeWatchdog" && ok "watchdog job scheduled" || bad "watchdog job missing"
+if wait_for 30 "any(v.endswith('(${APP_CODE:-0})') for v in d['app_versions'])"; then ok "app version reported to the portal ($(st "d['app_versions']"))"; else bad "app version not reported: $(st "d['app_versions']")"; fi
+
+# 3b. hi-res still from the main stream (bridge 2.5.0): a crop of the "open" camera, uploaded as multipart
+curl -fsS -X POST http://127.0.0.1:8765/test/still -d '{"rid":"emu-still-01","track":"t1","deadline_ms":8000}' >/dev/null
+if wait_for 60 "len(d['stills'])>=1"; then
+  st "d['stills'][0]['meta']" > "$OUT/still1.json"
+  if [ "$(st "d['stills'][0]['meta']['main_w']==640 and d['stills'][0]['pictures'][0]['sha_ok'] and d['stills'][0]['meta']['stills'][0]['track_ref']=='t1'")" = "True" ]; then
+    ok "still: crop of the 640x360 main stream uploaded, sha256 matches (cold start $(st "d['stills'][0]['meta']['capture_delay_ms']") ms)"
+  else bad "still metadata wrong: $(cat "$OUT/still1.json")"; fi
+else bad "no still uploaded (results: $(st "d['still_results']"))"; fi
+sleep 6
+curl -fsS -X POST http://127.0.0.1:8765/test/still -d '{"rid":"emu-still-02","track":"t2","deadline_ms":1500}' >/dev/null
+if wait_for 30 "len(d['stills'])>=2"; then ok "second still from the warm stream within the 1.5 s deadline (capture delay $(st "d['stills'][1]['meta']['capture_delay_ms']") ms)"
+else bad "second still missing (results: $(st "d['still_results']"))"; fi
 
 # 4. update (same APK again = package replaced): pairing kept, bridge back by itself, no new pairing
 n0=$(st "len(d['started_at'])")
@@ -86,6 +100,16 @@ adb install -r "$NEW_APK" >/dev/null
 if wait_for 240 "len(d['started_at'])>$n0 and d['pairs']==1 and time.time()-d['last']['t']<20"; then
   ok "after the update the bridge restarted by itself with its saved pairing (no new code)"
 else bad "bridge did not come back after the update"; fi
+
+# 4b. in-app update check (app 1.0.18+): the app reads <portal>/bridge/latest.json (here the mock portal, which
+#     announces version ${APP_CODE}+1 with this APK as its file), downloads it and checks its SHA-256. The same APK is
+#     then refused by the package check ("not newer than this app") - nothing is installed.
+if wait_for 180 "d['manifest_gets']>0 and d['apk_gets']>0"; then ok "update check read /bridge/latest.json and downloaded the announced APK"
+else bad "no update check against /bridge/latest.json (gets: $(st "d['manifest_gets']"), apk: $(st "d['apk_gets']"))"; fi
+for _ in $(seq 1 30); do adb logcat -d -s CCTVUpdate > "$OUT/update.txt" 2>/dev/null; grep -q "not newer than this app\|ready to install" "$OUT/update.txt" && break; sleep 3; done
+grep -q "update available: 1.0.$(( ${APP_CODE:-0} + 1 ))" "$OUT/update.txt" && ok "the app found the newer version 1.0.$(( ${APP_CODE:-0} + 1 ))" || bad "update not found: $(tail -5 "$OUT/update.txt")"
+grep -q "sha256 ok" "$OUT/update.txt" && ok "downloaded APK SHA-256 checked" || bad "SHA-256 not checked: $(tail -5 "$OUT/update.txt")"
+grep -q "not newer than this app" "$OUT/update.txt" && ok "an APK that is not really newer is refused (package check)" || bad "package check missing: $(tail -5 "$OUT/update.txt")"
 
 # 5. reboot: BOOT_COMPLETED starts it again
 n1=$(st "len(d['started_at'])")
@@ -104,6 +128,6 @@ if wait_for 120 "d['last'].get('wifi_state')=='ok'"; then ok "Wi-Fi back reporte
 if wait_for 150 "$(cams_ok)"; then ok "cameras back after the Wi-Fi returned"; else bad "cameras not back after the Wi-Fi returned"; fi
 
 adb logcat -d -s CCTVBridge CCTVLan CCTVUpdate python.stdout python.stderr AndroidRuntime > "$OUT/logcat.txt" 2>/dev/null
-st "{k: d[k] for k in ('pairs','heartbeats','started_at','frames','wifi','versions')}"
+st "{k: d[k] for k in ('pairs','heartbeats','started_at','frames','wifi','versions','app_versions','manifest_gets','apk_gets','still_results')}"
 echo "emulator test: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]
