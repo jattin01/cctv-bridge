@@ -209,7 +209,7 @@ class CameraWorker:
                 if data:
                     self._push_started = time.time()
                     try:
-                        r = self.portal.push(self.camera_id, data)
+                        r = self._push(data)
                         took = time.time() - self._push_started
                         if r.status_code == 200:
                             self._back_online()
@@ -232,6 +232,8 @@ class CameraWorker:
                         elif r.status_code in RETRY_STATUS:
                             self._keep(frame, at)
                             self._went_offline(f"portal not answering (HTTP {r.status_code})")
+                        elif self._refused(r):         # on-demand view: the portal does not want it any more
+                            continue
                         else:
                             self._back_online()
                             self.ok = False
@@ -248,6 +250,14 @@ class CameraWorker:
             elif self.ok and time.time() - self.last_frame_at > 20:
                 self.ok, self.real_fps = False, 0.0
             self._stop.wait(max(0.0, 1.0 / self.fps - (time.time() - t0)))
+
+    def _push(self, data: bytes):
+        """Post one picture (OnDemandWorker sends it as an on-demand view picture)."""
+        return self.portal.push(self.camera_id, data)
+
+    def _refused(self, r) -> bool:
+        """An answer that ends this worker (OnDemandWorker: 410 = nobody watches any more). True = handled."""
+        return False
 
     def _answer(self, r) -> None:
         """The portal's answer to a picture: {"view": {...}} while someone watches this camera big."""

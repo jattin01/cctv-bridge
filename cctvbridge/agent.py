@@ -3,7 +3,8 @@
     not paired -> pair with a portal code (CCTV_PAIR_CODE / `cctv-bridge pair 123456` / local page), or show a
                   claim code for an admin to type in the portal
     paired     -> fetch the signed config -> run one worker per camera -> heartbeat every ~10 s (health, cameras,
-                  warnings) -> long-poll for commands (scan, test a device, restart, update, upload logs)
+                  warnings) -> long-poll for commands (scan, test a device, restart, update, upload logs, hi-res
+                  stills, on-demand view of a switched-off channel - ondemand.py)
 
 Everything is outgoing HTTPS. If the portal is unreachable the cameras keep their last config and it retries; their
 pictures go to the offline buffer (buffer.py) and are sent after the portal is back, oldest first, at a limited rate.
@@ -70,6 +71,8 @@ class Agent:
         self.backlog = BacklogUploader(self.buffer, lambda: self.portal if self.ident.paired else None, self.live_busy)
         from .stills import Stills
         self.stills = Stills(self)                    # hi-res stills from the main stream, on the portal's request
+        from .ondemand import OnDemand
+        self.ondemand = OnDemand(self)                # switched-off channels while somebody watches them (2.6.0)
         self.site_limits: dict = {}                   # the site's upload limit + use (from the heartbeat answer)
         self.clock_offset_ms: int | None = None       # portal clock - this clock, measured at heartbeats
 
@@ -227,6 +230,7 @@ class Agent:
                     w.main_source = c.get("main_source")
                     if c["camera_id"]:
                         w.camera_id = c["camera_id"]
+        self.ondemand.sync()                           # a watched switched-off channel switched on: normal worker
 
     # ------------------------------------------------------------ heartbeat + commands
     def camera_report(self) -> list[dict]:
@@ -238,7 +242,7 @@ class Agent:
 
     def heartbeat(self) -> None:
         sent_logs = self.shipper.drain()
-        metrics = {**sysinfo.metrics(self.home), **self.backlog_report()}
+        metrics = {**sysinfo.metrics(self.home), **self.backlog_report(), "ondemand_running": len(self.ondemand.running())}
         body = {**_sysinfo(), "started_at": self.started_at.isoformat(), "applied_version": int(self.config.get("version") or 0),
                 "metrics": metrics, "cameras": self.camera_report(), "logs": sent_logs}
         found = self.pending_discovered
@@ -312,6 +316,9 @@ class Agent:
         if c.get("kind") == "still":                  # own thread: never waits behind a scan (deadline ~1.5 s)
             threading.Thread(target=self._do_still, args=(c,), daemon=True, name="still").start()
             return
+        if c.get("kind") in ("ondemand_start", "ondemand_stop"):     # own thread: somebody waits for the picture
+            threading.Thread(target=self._do_ondemand, args=(c,), daemon=True, name="ondemand").start()
+            return
         self._pool.submit(self._do_command, c)
 
     def _do_still(self, c: dict) -> None:
@@ -320,6 +327,15 @@ class Agent:
             ok, result = self.stills.handle(c.get("args") or {})
         except Exception as e:  # noqa: BLE001
             log.warning("Still failed: %s", e)
+            ok, result = True, {"status": "skipped", "reason": "error", "message": str(e)[:200]}
+        self._finish(cid, ok, result)
+
+    def _do_ondemand(self, c: dict) -> None:
+        cid = int(c.get("id") or 0)
+        try:
+            ok, result = self.ondemand.handle(str(c.get("kind")), c.get("args") or {})
+        except Exception as e:  # noqa: BLE001
+            log.warning("On-demand view failed: %s", e)
             ok, result = True, {"status": "skipped", "reason": "error", "message": str(e)[:200]}
         self._finish(cid, ok, result)
 
@@ -471,6 +487,7 @@ class Agent:
             self.stop.wait(max(120, int(disc.get("every_min") or 10) * 60))
 
     def _unpair(self) -> None:
+        self.ondemand.stop_all("bridge removed in the portal")
         with self._lock:
             for w in self.workers.values():
                 w.stop()
@@ -512,6 +529,7 @@ class Agent:
             for w in self.workers.values():
                 w.stop()
         self.stills.stop()
+        self.ondemand.stop_all()
         self.backlog.stop()
         self.buffer.close()
         log.warning("CCTV Bridge stopped")

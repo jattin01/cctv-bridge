@@ -43,6 +43,47 @@ def is_auth_error(text: str) -> bool:
     return any(w in t for w in AUTH_WORDS)
 
 
+# why the video step of a connection test failed, from FFmpeg's / the recorder's own words (bridge 2.6.0)
+LOGIN_TEXT = "wrong username or password (the recorder may lock the account after several wrong tries)"
+NOSTREAM_TEXT = "this channel/stream does not exist on the recorder - try channel 1 or main stream"
+_LOGIN_WORDS = ("401", "unauthorized", "authorization failed", "403 forbidden")
+_NOSTREAM_WORDS = ("404", "not found", "454", "session not found", "stream not found")
+
+
+def video_reason(text: str = "", rtsp_status: int | None = None) -> str | None:
+    """Plain reason for a failed picture: wrong login / no such channel or stream; None = keep the usual message
+    (connection refused, timeout ...). `text` = FFmpeg's error output, `rtsp_status` = the recorder's answer to an
+    RTSP DESCRIBE (0 / None = no answer)."""
+    t = (text or "").lower()
+    if any(w in t for w in _LOGIN_WORDS) or rtsp_status in (401, 403):
+        return LOGIN_TEXT
+    if any(w in t for w in _NOSTREAM_WORDS) or rtsp_status in (404, 454):
+        return NOSTREAM_TEXT
+    return None
+
+
+def safe_text(text: str, password: str = "") -> str:
+    """Error text for screens / logs: passwords in addresses and the password itself replaced by ***."""
+    out = prof.mask(text or "")
+    if password and len(password) >= 3:
+        out = out.replace(password, "***")
+    return out
+
+
+def explain_video_failure(err: str, url: str, user: str, password: str, describe=None) -> str:
+    """Detail for a failed video step: the reason (from FFmpeg's words, else one RTSP DESCRIBE with the login, like a
+    player) + the masked original message."""
+    reason = video_reason(err)
+    if reason is None and url.lower().startswith(("rtsp://", "rtsps://")) and not is_auth_error(err):
+        try:
+            code = (describe or channels.describe)(url, user, password)
+        except Exception:  # noqa: BLE001
+            code = 0
+        reason = video_reason("", code)
+    msg = safe_text(err, password)
+    return f"{reason} ({msg})" if reason else msg
+
+
 def grab_with_retry(registry, url: str, opts: dict, tries: int = 2, wait: float = 2.0, grab=None):
     """One picture; a failure that is not a login problem (timeout, network blip, the recorder busy) is tried
     again. Login errors are never retried: recorders lock the account after a few wrong logins."""
@@ -104,7 +145,8 @@ def test(args: dict, password: str, registry, settings: dict, extra_profiles: li
             snapshot = base64.b64encode(buf.tobytes()).decode()
         steps.append({"name": f"Video channel {channel} ({stream})", "ok": True, "detail": f"{w}x{h}"})
     except (SourceError, prof.ProfileError, onvif.OnvifError) as e:
-        steps.append({"name": f"Video channel {channel} ({stream})", "ok": False, "detail": str(e)})
+        detail = explain_video_failure(str(e), url, dev["username"], password) if url else safe_text(str(e), password)
+        steps.append({"name": f"Video channel {channel} ({stream})", "ok": False, "detail": detail})
     if snapshot is not None and not chans and args.get("inspect", True) and not p.get("snapshot"):
         # ONVIF off / no channel list: ask the maker's web API, else probe the channel addresses (RTSP DESCRIBE)
         found, how = channels.discover(p, host, rtsp_port, int(args.get("http_port") or 80), dev["username"], password,
