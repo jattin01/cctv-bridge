@@ -65,6 +65,24 @@ Local status page: `http://127.0.0.1:47652` (only reachable from the computer it
 Everything else — adding devices, choosing channels, frames per second, resolution, restart, update, logs — is done
 remotely from the portal. Settings arrive **signed**; the bridge rejects anything not signed by its portal.
 
+## Sleep and laptop lids (2.6.1+)
+
+A computer that sleeps sends nothing. While at least one camera is switched on, the bridge asks the system not to
+go to sleep when idle (the display may still turn off); with no camera, or when the bridge stops, the request ends.
+Windows: a power request (`PowerSetRequest`, system required) plus `SetThreadExecutionState`, made by the bridge
+service itself - check with `powercfg /requests` (as administrator): it lists "CCTV Bridge: sending cameras to the
+CCTV portal". macOS: an IOKit assertion (`pmset -g assertions`), else `caffeinate -i`. Linux: `systemd-inhibit
+--what=sleep:idle` when systemd is there. Android: the app's own wake lock. The bridge log says
+`sleep guard: on (...)` or `sleep guard: failed: <reason>`; the portal shows it on the bridge, with a note when a
+laptop runs on battery, and "the computer was asleep from X to Y" after a sleep.
+
+Closing a laptop's lid still makes it sleep. Opt-in per bridge in the portal: **Keep running when the lid is closed
+(on charger)** (Windows only, setting `lid_guard`). It sets the active power plan's lid-close action **for AC power
+only** to "Do nothing" (`SUB_BUTTONS` / `LIDACTION`), after saving the old value in `<data>\lid_guard.json`; turning
+the option off, removing the bridge in the portal or uninstalling puts the old value back. The battery (DC) setting
+is never read or changed. macOS / Linux: not supported. The portal setting `keep_awake: false` turns the sleep guard
+off for a bridge.
+
 ## Internet outages (2.4.0+)
 
 If the portal cannot be reached (internet down, portal restarting, no answer within 8 s) the bridge keeps the

@@ -18,7 +18,7 @@ import threading
 import time
 from datetime import datetime, timezone
 
-from . import __version__, crypto, devices, discovery, sysinfo, updater
+from . import __version__, crypto, devices, discovery, power, sysinfo, updater
 from . import logs as logmod
 from .api import ApiError, Portal, Unauthorized
 from .buffer import BUFFER_DEFAULTS, BacklogUploader, OfflineBuffer
@@ -31,7 +31,9 @@ DEFAULT_SERVER = os.environ.get("CCTV_SERVER", "https://cctv-agent.welovegoogle.
 BUILTIN_SETTINGS = {"fps": 3.0, "height": 720, "quality": 75, "aspect": "auto", "heartbeat_sec": 10, "max_cameras": 32, "transport": "tcp",
                     "discovery": {"enabled": True, "every_min": 10, "subnets": [], "onvif": True, "webcams": False},
                     "retry": {"initial_sec": 3, "max_sec": 60}, "timeouts": {"connect_sec": 8, "read_sec": 8},
-                    "log_level": "INFO", "buffer": dict(BUFFER_DEFAULTS)}
+                    "log_level": "INFO", "buffer": dict(BUFFER_DEFAULTS),
+                    "keep_awake": True,     # 2.6.1: no idle sleep while a camera is switched on (power.py)
+                    "lid_guard": False}     # 2.6.1: Windows laptop keeps running with the lid closed ON CHARGER (opt-in)
 
 
 class Agent:
@@ -75,6 +77,7 @@ class Agent:
         self.ondemand = OnDemand(self)                # switched-off channels while somebody watches them (2.6.0)
         self.site_limits: dict = {}                   # the site's upload limit + use (from the heartbeat answer)
         self.clock_offset_ms: int | None = None       # portal clock - this clock, measured at heartbeats
+        self.power = power.PowerGuard(self.home, app_dir_fn=updater.app_dir)   # sleep guard + lid option (2.6.1)
 
     # ------------------------------------------------------------ pairing
     def pair(self, code: str, server: str | None = None) -> dict:
@@ -230,7 +233,15 @@ class Agent:
                     w.main_source = c.get("main_source")
                     if c["camera_id"]:
                         w.camera_id = c["camera_id"]
+            n = len(self.workers)
+        self._power_wanted(n)
         self.ondemand.sync()                           # a watched switched-off channel switched on: normal worker
+
+    def _power_wanted(self, cameras: int) -> None:
+        """Stay awake while a camera is switched on (unless the portal turned keep_awake off); the lid option only
+        once a config from the portal is known (no config = leave the lid setting alone)."""
+        self.power.set_wanted(awake=cameras > 0 and bool(self.settings.get("keep_awake", True)),
+                              lid=bool(self.settings.get("lid_guard")) if self.config else None)
 
     # ------------------------------------------------------------ heartbeat + commands
     def camera_report(self) -> list[dict]:
@@ -242,7 +253,8 @@ class Agent:
 
     def heartbeat(self) -> None:
         sent_logs = self.shipper.drain()
-        metrics = {**sysinfo.metrics(self.home), **self.backlog_report(), "ondemand_running": len(self.ondemand.running())}
+        metrics = {**sysinfo.metrics(self.home), **self.backlog_report(), "ondemand_running": len(self.ondemand.running()),
+                   **self.power.report()}
         body = {**_sysinfo(), "started_at": self.started_at.isoformat(), "applied_version": int(self.config.get("version") or 0),
                 "metrics": metrics, "cameras": self.camera_report(), "logs": sent_logs}
         found = self.pending_discovered
@@ -492,6 +504,7 @@ class Agent:
             for w in self.workers.values():
                 w.stop()
             self.workers.clear()
+        self.power.set_wanted(awake=False, lid=False)   # removed in the portal: lid setting back as it was
         self.ident.token = self.ident.bridge_id = ""
         self.ident.save(self.home)
         self.portal = None
@@ -500,6 +513,7 @@ class Agent:
     def run(self) -> int:
         from . import localui
         log.warning("CCTV Bridge %s starting (data: %s)", __version__, self.home)
+        self.power.start()
         try:
             localui.start(self)
         except OSError as e:
@@ -528,6 +542,8 @@ class Agent:
         with self._lock:
             for w in self.workers.values():
                 w.stop()
+        self.power.set_wanted(awake=False)
+        self.power.stop()
         self.stills.stop()
         self.ondemand.stop_all()
         self.backlog.stop()

@@ -101,6 +101,19 @@ set PYTHONPATH=$App\versions\%V%
 `$ErrorActionPreference = 'SilentlyContinue'
 Stop-ScheduledTask -TaskName '$Task'; Unregister-ScheduledTask -TaskName '$Task' -Confirm:`$false
 Get-CimInstance Win32_Process -Filter "Name='python.exe'" | Where-Object { `$_.CommandLine -like '*CCTVBridge*' } | ForEach-Object { Stop-Process -Id `$_.ProcessId -Force }
+# cctv-lid-restore: put back the lid-close action (on charger) that CCTV Bridge changed (battery settings untouched)
+`$lg = '$Data\lid_guard.json'
+if (Test-Path `$lg) {
+  # the bridge itself runs as pythonw.exe: stopped first, or it would set the lid action again
+  Get-CimInstance Win32_Process -Filter "Name='pythonw.exe'" | Where-Object { `$_.CommandLine -like '*CCTVBridge*' } | ForEach-Object { Stop-Process -Id `$_.ProcessId -Force }
+  Start-Sleep 2
+  try {
+    `$j = Get-Content `$lg -Raw | ConvertFrom-Json
+    foreach (`$p in `$j.schemes.PSObject.Properties) { powercfg /setacvalueindex `$p.Name SUB_BUTTONS LIDACTION ([int]`$p.Value) | Out-Null }
+    powercfg /setactive SCHEME_CURRENT | Out-Null
+    Remove-Item `$lg -Force
+  } catch {}
+}
 Start-Sleep 3
 foreach (`$i in 1..5) { Remove-Item '$App' -Recurse -Force; if (-not (Test-Path '$App')) { break }; Start-Sleep 3 }
 Remove-Item "`$env:ProgramData\Microsoft\Windows\Start Menu\Programs\CCTV Bridge.url" -Force
