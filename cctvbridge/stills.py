@@ -174,20 +174,34 @@ class MainReader:
         o = self.w.opts
         # native size (never enlarged), FFmpeg's own JPEG at high quality: cut + encoded once more on request only
         opts = {**o, "fps": WARM_FPS, "height": 4320, "aspect": "keep", "quality": 92, "jpeg": True}
+        from .camera import guarded_connect
+        from .hikcapture import classify_rtsp_failure
+        guard, who = getattr(self.w, "guard", None), f"still:{self.w.key}"
         try:
             while not stop.is_set():
+                if not guarded_connect(guard, who, stop):     # recorder login stopped / being checked: not now
+                    if guard is not None and guard.locked:
+                        self.error = "recorder login stopped (wrong username or password)"
+                    continue
+                got = False
                 try:
                     conn = self.w.registry.for_source(self.source)
                     for frame in conn.frames(self.source, opts, stop):
+                        if not got and guard is not None:
+                            guard.success(who)
+                        got = True
                         with self.cond:
                             self.ring.append((time.monotonic(), frame))
                             self.error = ""
                             self.cond.notify_all()
                         if stop.is_set():
                             break
+                    if guard is not None and not got:
+                        guard.release(who)
                 except Exception as e:  # noqa: BLE001 - the normal pictures go on whatever happens here
                     self.error = mask(str(e))[:150]
                     log.info("%s: main stream for stills not available (%s)", self.w.name, self.error)
+                    classify_rtsp_failure(guard, who, str(e), self.source, got)
                 stop.wait(2)
         finally:
             with self.cond:

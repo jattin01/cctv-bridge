@@ -18,7 +18,7 @@ import threading
 import time
 from datetime import datetime, timezone
 
-from . import __version__, crypto, devices, discovery, power, sysinfo, updater
+from . import __version__, crypto, devices, discovery, hikcapture, power, sysinfo, updater
 from . import logs as logmod
 from .api import ApiError, Portal, Unauthorized
 from .buffer import BUFFER_DEFAULTS, BacklogUploader, OfflineBuffer
@@ -47,6 +47,9 @@ class Agent:
         self.ident.server = self.ident.server or DEFAULT_SERVER
         self.local = LocalState.load(self.home)
         self.registry = default_registry(self.home / "plugins")
+        from .hikcapture import HikConnector, HikHub
+        self.hik = HikHub()                           # recorder login guards + Hikvision snapshot capture (2.6.2)
+        self.registry.add_connector(HikConnector(self.hik, self.registry))
         self.portal: Portal | None = None
         self.config: dict = {}
         self.settings: dict = dict(BUILTIN_SETTINGS)
@@ -166,6 +169,7 @@ class Agent:
         out: dict[str, dict] = {}
         self.failed = {}
         extra = (self.config.get("profiles") or []) + self.registry.profiles
+        seen: set[int] = set()
         for dev in self.config.get("devices") or []:
             try:
                 pwd = self.keys.open_sealed(dev.get("secret") or "", self.ident.bridge_id)
@@ -176,6 +180,11 @@ class Agent:
                             "name": ch.get("name") or dev["name"], "kind": dev["kind"],
                             "error": "password cannot be opened on this bridge - type it again in the portal (Devices)"}
                 continue
+            dev_id = int(dev["id"])
+            seen.add(dev_id)
+            guard = self.hik.guard(dev_id, hikcapture.cred_key(dev, pwd), f"{dev.get('name') or 'recorder'} ({dev.get('host')})")
+            capture = devices.capture_of(dev.get("profile") or "", (dev.get("options") or {}).get("capture"))
+            snap_keys: list[tuple[str, int, str]] = []
             for ch in dev.get("channels") or []:
                 if not ch.get("enabled"):
                     continue
@@ -194,7 +203,18 @@ class Agent:
                         view = None
                 out[key] = {"name": ch.get("name") or f"{dev['name']} CH{ch['channel']}", "kind": dev["kind"],
                             "source": src, "camera_id": ch.get("camera_id"), "view_source": view,
-                            "main_source": src if stream == "main" else view}
+                            "main_source": src if stream == "main" else view, "dev_id": dev_id}
+                if capture != "rtsp":
+                    snap_keys.append((key, int(ch["channel"]), stream))
+            if snap_keys:                             # Hikvision snapshot / auto: pictures over HTTP (hikcapture)
+                hd = self.hik.device(dev_id)
+                hd.configure(dev, pwd, capture, {(c, s): out[k]["source"] for k, c, s in snap_keys},
+                             hikcapture.cred_key(dev, pwd), min(c for _, c, _ in snap_keys), guard)
+                for k, c, s in snap_keys:
+                    out[k]["source"] = hikcapture.source(dev_id, c, s, hd.gen, capture)
+            else:
+                self.hik.drop_device(dev_id)          # back on RTSP: no snapshot session kept open
+        self.hik.prune(seen)
         for c in self.local.cameras:
             if c.enabled and c.source:
                 try:
@@ -223,6 +243,7 @@ class Agent:
                                      c.get("view_source"), buffer=self.buffer)
                     w.camera_id = c["camera_id"] or self.ids.get(key)
                     w.main_source = c.get("main_source")
+                    w.guard = self.hik.guards.get(c["dev_id"]) if c.get("dev_id") is not None else None
                     w.start()
                     self.workers[key] = w
                     log.info("Sending %s", c["name"], extra={"ship": True})
@@ -231,6 +252,7 @@ class Agent:
                     w.name = c["name"]
                     w.view_source = c.get("view_source")
                     w.main_source = c.get("main_source")
+                    w.guard = self.hik.guards.get(c["dev_id"]) if c.get("dev_id") is not None else None
                     if c["camera_id"]:
                         w.camera_id = c["camera_id"]
             n = len(self.workers)
@@ -254,7 +276,7 @@ class Agent:
     def heartbeat(self) -> None:
         sent_logs = self.shipper.drain()
         metrics = {**sysinfo.metrics(self.home), **self.backlog_report(), "ondemand_running": len(self.ondemand.running()),
-                   **self.power.report()}
+                   **self.power.report(), **self.hik.report()}
         body = {**_sysinfo(), "started_at": self.started_at.isoformat(), "applied_version": int(self.config.get("version") or 0),
                 "metrics": metrics, "cameras": self.camera_report(), "logs": sent_logs}
         found = self.pending_discovered
@@ -362,7 +384,21 @@ class Agent:
             elif kind == "test_device":
                 pwd = self.keys.open_sealed(args.get("secret") or "", self.ident.bridge_id)
                 extra = (self.config.get("profiles") or []) + self.registry.profiles
-                ok, result = devices.test(args, pwd, self.registry, self.settings, extra)
+                key, dev_id = hikcapture.cred_key(
+                    {k: args.get(k) for k in ("profile", "host", "rtsp_port", "http_port", "username")}, pwd), 0
+                try:
+                    dev_id = int(args.get("device_id") or 0)
+                except (TypeError, ValueError):
+                    pass
+                wait = self.hik.test_wait(dev_id, key)    # the running device is stopped with this very login
+                if wait:
+                    ok, result = False, {"ok": False, "message": f"This login was refused by the recorder; the bridge "
+                                         f"stopped using it so the account is not locked. Test again in {wait} s, or "
+                                         "type the password again.", "steps": []}
+                else:
+                    ok, result = devices.test(args, pwd, self.registry, self.settings, extra)
+                    if ok and dev_id:                     # same login as the running device: lift a login stop
+                        self.hik.test_passed(dev_id, key)
             elif kind == "stream_settings":           # read / change a recorder channel's sub-stream (dvrstream.py)
                 from . import dvrstream
                 dev = next((d for d in self.config.get("devices") or [] if int(d.get("id") or 0) == int(args.get("device_id") or -1)), None)

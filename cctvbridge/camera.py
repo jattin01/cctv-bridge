@@ -18,6 +18,7 @@ import threading
 import time
 
 from .connectors import SourceError, backoff_waits, sleep_until
+from .hikcapture import AuthLocked, classify_rtsp_failure
 from .profiles import mask
 
 log = logging.getLogger("cctv-bridge")
@@ -27,11 +28,9 @@ SLOW_PUSH_SEC = 2.0      # a picture on its way longer than this: the reader sta
 RETRY_STATUS = (500, 502, 503, 504)      # portal restarting / proxy without the app: like "not reachable"
 
 
-def fit(frame, height: int, aspect: str = "auto"):
-    """A decoded picture at most `height` high with square pixels in the wanted shape (see connectors.builtin
-    scale_filter, which does the same inside FFmpeg)."""
-    import cv2
-    h, w = frame.shape[:2]
+def fit_size(w: int, h: int, height: int, aspect: str = "auto") -> tuple[int, int]:
+    """(width, height) a w x h picture gets from fit() - without decoding it (snapshot JPEGs that already have the
+    right size are sent as they are)."""
     th = min(int(height), h) // 2 * 2 or h
     if aspect in ASPECTS:
         a = ASPECTS[aspect]
@@ -41,6 +40,17 @@ def fit(frame, height: int, aspect: str = "auto"):
         a = w / h
     tw = max(2, int(th * a) // 2 * 2)
     if (tw, th) == (w, h) or (aspect not in ASPECTS and th == h and abs(tw - w) <= 2):
+        return w, h
+    return tw, th
+
+
+def fit(frame, height: int, aspect: str = "auto"):
+    """A decoded picture at most `height` high with square pixels in the wanted shape (see connectors.builtin
+    scale_filter, which does the same inside FFmpeg)."""
+    import cv2
+    h, w = frame.shape[:2]
+    tw, th = fit_size(w, h, height, aspect)
+    if (tw, th) == (w, h):
         return frame
     return cv2.resize(frame, (tw, th), interpolation=cv2.INTER_AREA if th < h else cv2.INTER_LINEAR)
 
@@ -87,6 +97,8 @@ class CameraWorker:
         self.reconnects, self.last_frame_at = 0, 0.0
         self._t, self._n = time.time(), 0
         self.view: ViewSender | None = None
+        self.guard = None                              # the device's LoginGuard (hikcapture; None = local camera)
+        self.capture_info: dict = {}                   # filled by the connector: {"capture": "snapshot" | ...}
 
     def apply(self, settings: dict) -> None:
         self.fps = max(0.2, min(float(settings.get("fps", 3)), 15.0))
@@ -109,6 +121,11 @@ class CameraWorker:
             st["offline_sec"] = round(time.time() - self.offline_since)
         if self.kept:
             st["kept"] = self.kept
+        cap = self.capture_info.get("capture") or ("rtsp" if self.source.lower().startswith(("rtsp://", "rtsps://")) else "")
+        if cap:
+            st["capture"] = cap
+            if self.capture_info.get("capture_why"):
+                st["capture_why"] = self.capture_info["capture_why"]
         v = self.view
         if v is not None and v.alive:
             st["view_fps"] = round(v.real_fps, 1)
@@ -116,15 +133,34 @@ class CameraWorker:
 
     def _reader(self) -> None:
         waits = backoff_waits(*self.retry)
+        locked_msg = ""
         while not self._stop.is_set():
             started = time.time()
             gen = self._gen = threading.Event()
             if self._stop.is_set():
                 return
+            g = self.guard
+            if g is not None:                          # lockout safety: may this channel log in to the recorder now?
+                ok, why, wait = g.admit(self.key, connect=not self.source.startswith("hik://"))
+                if not ok:
+                    if g.locked:
+                        self.ok, self.error, self.real_fps = False, why, 0.0
+                        if why != locked_msg:
+                            locked_msg = why
+                            log.warning("%s: %s", self.name, why)
+                    if sleep_until(self._stop, max(0.5, wait)):
+                        return
+                    continue
+            got = False
             try:
                 conn = self.registry.for_source(self.source)
-                for frame in conn.frames(self.source, dict(self.opts), gen):
+                opts = {**self.opts, "report": self.capture_info, "who": self.key}
+                for frame in conn.frames(self.source, opts, gen):
                     now = time.time()
+                    if not got:
+                        got, locked_msg = True, ""
+                        if g is not None:
+                            g.success(self.key)
                     with self._lock:
                         self._frame, self._frame_at = frame, now
                     self.peek = frame
@@ -137,14 +173,36 @@ class CameraWorker:
                     if gen.is_set():
                         break
                 if self._stop.is_set():
+                    if g is not None and not got:
+                        g.release(self.key)
                     return
                 if gen.is_set():                       # new settings: start again at once (not an error)
+                    if g is not None and not got:
+                        g.release(self.key)
                     continue
                 raise SourceError("the stream ended")
+            except AuthLocked as e:                    # login refused: every channel of the device stops (no retry)
+                self.ok, self.error, self.real_fps = False, str(e), 0.0
+                if str(e) != locked_msg:
+                    locked_msg = str(e)
+                    log.warning("%s: %s", self.name, e)
+                if sleep_until(self._stop, max(1.0, min(e.wait, 30.0))):
+                    return
+                continue
             except SourceError as e:
                 msg = str(e)
             except Exception as e:  # noqa: BLE001 - keep the camera alive whatever the library throws
                 msg = f"{type(e).__name__}: {mask(str(e))[:150]}"
+            if g is not None:
+                if self._stop.is_set():                # stopped (removed / new address): no verdict, give the turn back
+                    g.release(self.key)
+                    return
+                classify_rtsp_failure(g, self.key, msg, self.source, got)
+                if g.locked:                           # this failure was the refused login: stop now, say why
+                    self.ok, self.error, self.real_fps = False, g.reason, 0.0
+                    locked_msg = g.reason
+                    log.warning("%s: %s", self.name, g.reason)
+                    continue
             if self._stop.is_set():
                 return
             if gen.is_set():
@@ -291,6 +349,17 @@ class CameraWorker:
             self.view.stop()
 
 
+def guarded_connect(guard, who: str, stop) -> bool:
+    """Extra readers of a device channel (sharp view, stills): False = not now (the device's login is stopped or
+    another channel checks it first) - the caller waits and asks again."""
+    if guard is None:
+        return True
+    ok, _why, wait = guard.admit(who)
+    if not ok:
+        stop.wait(max(1.0, min(wait, 10.0)))
+    return ok
+
+
 class ViewSender:
     """Sharp pictures of one camera for the portal's big live view, only while the portal keeps asking."""
 
@@ -336,15 +405,25 @@ class ViewSender:
         threading.Thread(target=watch, daemon=True, name=f"view-watch-{self.cam.key[:20]}").start()
         o = self.cam.opts
         opts = {**o, "fps": self.fps, "height": self.height, "quality": self.quality, "jpeg": True}
+        who = f"view:{self.cam.key}"
         try:
             while not stop.is_set():
+                if not guarded_connect(self.cam.guard, who, stop):
+                    continue
+                got = False
                 try:
                     conn = self.cam.registry.for_source(self.source)
                     for frame in conn.frames(self.source, opts, stop):
+                        if not got and self.cam.guard is not None:
+                            self.cam.guard.success(who)
+                        got = True
                         with self._lock:
                             self._frame = frame
+                    if self.cam.guard is not None and not got:
+                        self.cam.guard.release(who)
                 except Exception as e:  # noqa: BLE001 - the normal pictures go on whatever happens here
                     log.info("%s: sharp view not available (%s)", self.cam.name, mask(str(e))[:150])
+                    classify_rtsp_failure(self.cam.guard, who, str(e), self.source, got)
                 stop.wait(3)
         finally:
             self._stop.set()

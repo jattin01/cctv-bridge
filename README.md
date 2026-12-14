@@ -65,6 +65,23 @@ Local status page: `http://127.0.0.1:47652` (only reachable from the computer it
 Everything else — adding devices, choosing channels, frames per second, resolution, restart, update, logs — is done
 remotely from the portal. Settings arrive **signed**; the bridge rejects anything not signed by its portal.
 
+## Hikvision snapshots (2.6.2+)
+
+For a Hikvision recorder the portal's device editor offers **Picture capture**: *Video stream (RTSP)*, *Snapshots*
+or *Automatic*. Snapshots fetch one JPEG per camera per picture from the recorder's web port
+(`/ISAPI/Streaming/channels/<ch>02/picture`, Digest login, one kept-alive connection per recorder) instead of decoding
+a continuous video stream: far less CPU on the bridge computer, good for 1 picture a second or less. The channels ask
+at different moments inside each second and at most 4 requests go to one recorder at the same time (a picture that
+cannot get a slot is skipped, never queued). *Automatic* takes one snapshot of the first channel at start and uses
+snapshots if that gives a picture, else the video stream (the reason is logged). New Hikvision devices start on
+*Automatic*; devices saved before 2.6.2 keep the video stream until changed. Watch live keeps using the video stream.
+
+**Recorder login safety (all makes, RTSP too):** recorders lock the account after a few wrong passwords. Until a
+login has worked, only one channel of a device tries; a refused login (HTTP/RTSP 401 or 403) stops every request to
+that device at once (camera error "wrong username or password") and nothing is tried again until the password /
+username / address is changed in the portal, or after a 30-minute pause (then exactly one try; the pause doubles up
+to 2 hours).
+
 ## Sleep and laptop lids (2.6.1+)
 
 A computer that sleeps sends nothing. While at least one camera is switched on, the bridge asks the system not to

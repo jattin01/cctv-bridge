@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import logging
+import re
 import time
 
 from . import channels, onvif
@@ -50,12 +51,21 @@ _LOGIN_WORDS = ("401", "unauthorized", "authorization failed", "403 forbidden")
 _NOSTREAM_WORDS = ("404", "not found", "454", "session not found", "stream not found")
 
 
+_LOGIN_RE = re.compile(r"\b401\b|unauthori[sz]ed|authorization failed")
+
+
+def login_refused(text: str) -> bool:
+    """FFmpeg / recorder text says the login was refused. "401" only as a word: FFmpeg's pointer addresses
+    ([h264 @ 0x55d4401e2c0]) must not look like a refused login."""
+    return bool(_LOGIN_RE.search((text or "").lower()))
+
+
 def video_reason(text: str = "", rtsp_status: int | None = None) -> str | None:
     """Plain reason for a failed picture: wrong login / no such channel or stream; None = keep the usual message
     (connection refused, timeout ...). `text` = FFmpeg's error output, `rtsp_status` = the recorder's answer to an
     RTSP DESCRIBE (0 / None = no answer)."""
     t = (text or "").lower()
-    if any(w in t for w in _LOGIN_WORDS) or rtsp_status in (401, 403):
+    if login_refused(t) or "403 forbidden" in t or rtsp_status in (401, 403):
         return LOGIN_TEXT
     if any(w in t for w in _NOSTREAM_WORDS) or rtsp_status in (404, 454):
         return NOSTREAM_TEXT
@@ -110,9 +120,11 @@ def test(args: dict, password: str, registry, settings: dict, extra_profiles: li
     rtsp_port = int(args.get("rtsp_port") or 554)
     web_port = int(args.get("onvif_port") or args.get("http_port") or 80)
     p = prof.get(args.get("profile") or "onvif", extra_profiles)
-    rtsp_open = port_open(host, rtsp_port, 3) if not p.get("snapshot") else True
-    steps.append({"name": f"RTSP port {rtsp_port}", "ok": rtsp_open,
-                  "detail": "open" if rtsp_open else "closed or not answering - is RTSP on in the device menu?"})
+    capture = capture_of(p["id"], args.get("capture"))
+    if capture != "snapshot":
+        rtsp_open = port_open(host, rtsp_port, 3) if not p.get("snapshot") else True
+        steps.append({"name": f"RTSP port {rtsp_port}", "ok": rtsp_open,
+                      "detail": "open" if rtsp_open else "closed or not answering - is RTSP on in the device menu?"})
     dev = {"profile": p["id"], "host": host, "rtsp_port": rtsp_port, "http_port": int(args.get("http_port") or 80),
            "onvif_port": args.get("onvif_port"), "username": args.get("username", ""),
            "rtsp_template": args.get("rtsp_template", ""), "options": {}}
@@ -132,6 +144,46 @@ def test(args: dict, password: str, registry, settings: dict, extra_profiles: li
             steps.append({"name": f"ONVIF / web port {web_port}", "ok": False, "detail": "closed"})
     channel, stream = int(args.get("channel") or 1), args.get("stream") or "sub"
     snapshot, w, h, url = None, None, None, ""
+    refused = False
+    if capture in ("snapshot", "auto"):        # bridge 2.6.2: test the mode the device will really use
+        from . import hikcapture
+        data, detail, refused = hikcapture.test_snapshot(
+            {**dev, "id": args.get("device_id") or 0, "name": args.get("name") or host}, password, channel, stream)
+        frame = None
+        if data is not None:
+            import numpy as np
+            frame = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
+        if frame is not None:
+            h, w = frame.shape[:2]
+            if h > PREVIEW_HEIGHT:
+                frame = cv2.resize(frame, (int(w * PREVIEW_HEIGHT / h) // 2 * 2, PREVIEW_HEIGHT), interpolation=cv2.INTER_AREA)
+            good, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 70])
+            if good:
+                snapshot = base64.b64encode(buf.tobytes()).decode()
+            url = f"http://{host}:{dev['http_port']}/ISAPI/Streaming/channels/{channel}0{1 if stream == 'main' else 2}/picture"
+        elif data is not None:
+            detail = "the recorder's picture could not be read"
+        if capture == "auto" and snapshot is None and not refused:
+            detail += " - automatic mode will use the RTSP video instead"
+        steps.append({"name": f"Snapshot channel {channel} ({stream}, web port {dev['http_port']})",
+                      "ok": snapshot is not None, "detail": safe_text(detail, password)})
+    if snapshot is None and not refused and capture != "snapshot":
+        snapshot, w, h, url = _video_step(registry, settings, dev, channel, stream, password, extra_profiles, steps)
+    snap_ok = capture != "rtsp" and bool(steps) and steps[-1]["name"].startswith("Snapshot") and steps[-1]["ok"]
+    ok, res = _finish_test(args, p, host, rtsp_port, dev, password, stream, snapshot, w, h, url, steps, info, chans, t0)
+    res["capture"] = "snapshot" if snap_ok or capture == "snapshot" else "rtsp"
+    return ok, res
+
+
+def capture_of(profile_id: str, capture) -> str:
+    """How a device's channels are read: snapshot / auto only for Hikvision (bridge 2.6.2), else RTSP."""
+    from .hikcapture import CAPTURES
+    return capture if profile_id == "hikvision" and capture in CAPTURES else "rtsp"
+
+
+def _video_step(registry, settings, dev, channel, stream, password, extra_profiles, steps):
+    import cv2
+    snapshot, w, h, url = None, None, None, ""
     try:
         url = source_for(dev, channel, stream, password, extra_profiles)
         to = settings.get("timeouts") or {}
@@ -147,6 +199,10 @@ def test(args: dict, password: str, registry, settings: dict, extra_profiles: li
     except (SourceError, prof.ProfileError, onvif.OnvifError) as e:
         detail = explain_video_failure(str(e), url, dev["username"], password) if url else safe_text(str(e), password)
         steps.append({"name": f"Video channel {channel} ({stream})", "ok": False, "detail": detail})
+    return snapshot, w, h, url
+
+
+def _finish_test(args, p, host, rtsp_port, dev, password, stream, snapshot, w, h, url, steps, info, chans, t0):
     if snapshot is not None and not chans and args.get("inspect", True) and not p.get("snapshot"):
         # ONVIF off / no channel list: ask the maker's web API, else probe the channel addresses (RTSP DESCRIBE)
         found, how = channels.discover(p, host, rtsp_port, int(args.get("http_port") or 80), dev["username"], password,

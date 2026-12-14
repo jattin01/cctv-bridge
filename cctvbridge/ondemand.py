@@ -183,12 +183,17 @@ class OnDemand:
             src = devices.source_for(dev, channel, "sub", pwd, extra)     # always the small stream
         except Exception as e:  # noqa: BLE001
             return skip("error", str(e)[:200])
+        hub = getattr(self.agent, "hik", None)
+        guard = hub.guards.get(device_id) if hub is not None else None
+        if guard is not None and guard.locked:          # lockout safety: no login while the device is stopped
+            return skip("error", guard.reason)
         settings = {**self.agent.settings,
                     "fps": _num(args.get("fps"), 0.5, 5, 2), "height": int(_num(args.get("height"), 240, 720, 360)),
                     "quality": int(_num(args.get("quality"), 40, 90, 70))}
         name = ch.get("name") or f"{dev.get('name')} CH{channel}"
         w = OnDemandWorker(f"od:{device_id}:{channel}", name, dev.get("kind") or "dvr", src, self.agent.registry,
                            self.agent.portal, settings, camera_id, lease, max_sec, on_end=self._forget)
+        w.guard = guard
         with self._lock:
             old = self.sessions.get(camera_id)
             if old is not None and not old._ended.is_set():        # started by a parallel command meanwhile
