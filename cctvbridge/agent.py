@@ -33,7 +33,8 @@ BUILTIN_SETTINGS = {"fps": 3.0, "height": 720, "quality": 75, "aspect": "auto", 
                     "retry": {"initial_sec": 3, "max_sec": 60}, "timeouts": {"connect_sec": 8, "read_sec": 8},
                     "log_level": "INFO", "buffer": dict(BUFFER_DEFAULTS),
                     "keep_awake": True,     # 2.6.1: no idle sleep while a camera is switched on (power.py)
-                    "lid_guard": False}     # 2.6.1: Windows laptop keeps running with the lid closed ON CHARGER (opt-in)
+                    "lid_guard": False,     # 2.6.1: Windows laptop keeps running with the lid closed ON CHARGER (opt-in)
+                    "watchdog_min": 5}      # 2.7.0: no portal contact this long -> the bridge restarts itself (0 = off)
 
 
 class Agent:
@@ -81,6 +82,8 @@ class Agent:
         self.site_limits: dict = {}                   # the site's upload limit + use (from the heartbeat answer)
         self.clock_offset_ms: int | None = None       # portal clock - this clock, measured at heartbeats
         self.power = power.PowerGuard(self.home, app_dir_fn=updater.app_dir)   # sleep guard + lid option (2.6.1)
+        from .watchdog import Watchdog
+        self.watchdog = Watchdog(self)                # no portal contact for 5 min -> restart itself (2.7.0)
 
     # ------------------------------------------------------------ pairing
     def pair(self, code: str, server: str | None = None) -> dict:
@@ -276,7 +279,7 @@ class Agent:
     def heartbeat(self) -> None:
         sent_logs = self.shipper.drain()
         metrics = {**sysinfo.metrics(self.home), **self.backlog_report(), "ondemand_running": len(self.ondemand.running()),
-                   **self.power.report(), **self.hik.report()}
+                   **self.power.report(), **self.hik.report(), **self.watchdog.report()}
         body = {**_sysinfo(), "started_at": self.started_at.isoformat(), "applied_version": int(self.config.get("version") or 0),
                 "metrics": metrics, "cameras": self.camera_report(), "logs": sent_logs}
         found = self.pending_discovered
@@ -550,6 +553,7 @@ class Agent:
         from . import localui
         log.warning("CCTV Bridge %s starting (data: %s)", __version__, self.home)
         self.power.start()
+        self.watchdog.start()
         try:
             localui.start(self)
         except OSError as e:

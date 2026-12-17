@@ -65,6 +65,15 @@ Local status page: `http://127.0.0.1:47652` (only reachable from the computer it
 Everything else — adding devices, choosing channels, frames per second, resolution, restart, update, logs — is done
 remotely from the portal. Settings arrive **signed**; the bridge rejects anything not signed by its portal.
 
+## Restarts itself when the portal is not reachable (2.7.0+)
+
+If the bridge has had no successful heartbeat for **5 minutes** (setting `watchdog_min`, `0` = off), it checks the
+network once (name lookup, connection, the portal's health page), saves the result in `<data>/watchdog.json` and
+restarts through the launcher, as after an update. If the clean stop hangs, the process is ended after 30 s. When
+the internet itself is down a restart does not help, so the wait doubles after each restart in a row (5, 10, 20, 40,
+60 min) and is reset by the first good heartbeat. Once the bridge is back, one line in its log says how long it was
+offline, how often it restarted and why. Only installed bridges restart; a bridge run from source only logs.
+
 ## Hikvision snapshots (2.6.2+)
 
 For a Hikvision recorder the portal's device editor offers **Picture capture**: *Video stream (RTSP)*, *Snapshots*
